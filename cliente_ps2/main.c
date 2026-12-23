@@ -30,14 +30,13 @@ extern unsigned int size_netman_irx;
 extern unsigned char smap_irx[];
 extern unsigned int size_smap_irx;
 
-// Fase 4: Menu inicial Progressive Scan + JPEG dinamico ate 640x360 (CT32)
 #define MAX_W             640
 #define MAX_H             360
-#define TEX_ALLOC_H       512 // Margem segura em RAM para uploads do GS
+#define TEX_ALLOC_H       512
 #define TEX_MEM_BYTES     (MAX_W * TEX_ALLOC_H * 4)
 
-#define CHUNK_SIZE        1400
-#define MAX_CHUNKS        250
+#define CHUNK_SIZE        1024
+#define MAX_CHUNKS        320
 #define MAX_JPEG_BYTES    (MAX_CHUNKS * CHUNK_SIZE)
 
 #define PS2_IP            "192.168.1.180"
@@ -75,7 +74,7 @@ typedef struct __attribute__((packed)) {
     u8  rjoy_v;
     u16 ps2_fps_x10;
     u16 dec_ms;
-    u8  video_mode; // 0 = 480i, 1 = 480p, 2 = 576p
+    u8  video_mode;
     u8  reserved;
 } CtrlPacket;
 
@@ -165,20 +164,19 @@ static int ask_video_mode(int *pad_locked) {
     scr_clear();
     scr_setXY(2, 2);
     scr_printf("==============================================\n");
-    scr_printf("          PStream PS2 - Fase 4 (JPEG)         \n");
+    scr_printf("         PStream PS2 - Fase 4 (Diagnostico)   \n");
     scr_printf("==============================================\n\n");
     scr_printf("  IP do PS2: %s   ->   PC: %s\n\n", PS2_IP, PC_IP);
     scr_printf("  Ativar Progressive Scan?\n\n");
-    scr_printf("    [ X ] SIM  - 480p progressivo (mais nitido)\n");
-    scr_printf("    [ O ] NAO  - 480i padrao (mais compativel)\n");
+    scr_printf("    [ X ] SIM  - 480p progressivo\n");
+    scr_printf("    [ O ] NAO  - 480i padrao (mais seguro)\n");
 #ifdef GS_MODE_DTV_576P
     scr_printf("    [^ ] 576p  - PAL progressivo (experimental)\n");
 #endif
-    scr_printf("\n  Atalhos durante o streaming:\n");
-    scr_printf("    SELECT + L3     : Alternar 480p / 480i\n");
-    scr_printf("    SELECT + R3     : Filtro Suave / Nitido\n");
-    scr_printf("    SELECT + R1     : Tela Cheia / Barras 4:3\n");
-    scr_printf("    L3 + R3 + START : Sair do aplicativo\n\n");
+    scr_printf("\n  Cores de diagnostico:\n");
+    scr_printf("    LARANJA : Aguardando pacotes do PC\n");
+    scr_printf("    ROXO    : Recebendo pacotes (sem frame cheio)\n");
+    scr_printf("    CIANO   : Frame chegou, falha ao decodificar\n\n");
     scr_printf("  Aguardando controle na Porta 1...\n");
 
     sleep_ms(300);
@@ -192,8 +190,8 @@ static int ask_video_mode(int *pad_locked) {
         int state = padGetState(0, 0);
         if (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1) {
             if (!status_printed) {
-                scr_setXY(2, 19);
-                scr_printf("  Controle pronto! Pressione sua escolha...  \n");
+                scr_setXY(2, 20);
+                scr_printf("  Controle pronto! Pressione X ou O...      \n");
                 status_printed = 1;
             }
 
@@ -201,29 +199,22 @@ static int ask_video_mode(int *pad_locked) {
                 u16 paddata = 0xFFFF ^ buttons.btns;
                 u16 choice_mask = PAD_CROSS | PAD_CIRCLE | PAD_TRIANGLE;
 
-                // Garante que o botao usado para abrir o ELF ja foi solto
                 if (!released) {
                     if ((paddata & choice_mask) == 0) {
                         released = 1;
                     }
                 } else {
                     if (paddata & PAD_CROSS) {
-                        scr_setXY(2, 21);
-                        scr_printf("  Iniciando em 480p (Progressive Scan)...    \n");
-                        sleep_ms(200);
+                        sleep_ms(150);
                         return VMODE_480P;
                     }
                     if (paddata & PAD_CIRCLE) {
-                        scr_setXY(2, 21);
-                        scr_printf("  Iniciando em 480i (padrao)...              \n");
-                        sleep_ms(200);
+                        sleep_ms(150);
                         return VMODE_480I;
                     }
 #ifdef GS_MODE_DTV_576P
                     if (paddata & PAD_TRIANGLE) {
-                        scr_setXY(2, 21);
-                        scr_printf("  Iniciando em 576p (experimental)...        \n");
-                        sleep_ms(200);
+                        sleep_ms(150);
                         return VMODE_576P;
                     }
 #endif
@@ -295,14 +286,11 @@ static void send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
 static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_bars) {
     float y0 = 0.0f;
     float y1 = (float)gsGlobal->Height;
-
     if (aspect_bars) {
-        // Mantem proporcao 16:9 quando a TV estiver configurada em 4:3
         float bar = (float)gsGlobal->Height * 0.125f;
         y0 = bar;
         y1 = (float)gsGlobal->Height - bar;
     }
-
     FlushCache(0);
     gsKit_texture_upload(gsGlobal, tex);
     gsKit_prim_sprite_texture(gsGlobal, tex,
@@ -321,7 +309,6 @@ int main(int argc, char *argv[]) {
     padPortOpen(0, 0, padBuf);
     int pad_locked = try_lock_dualshock();
 
-    // Menu inicial Sim/Nao em modo seguro (480i) antes de ativar Progressive Scan
     int video_mode = ask_video_mode(&pad_locked);
     int filter_linear = 1;
     int aspect_bars = 0;
@@ -344,7 +331,6 @@ int main(int argc, char *argv[]) {
     gsKit_queue_exec(gsGlobal);
 
     if (!tex.Mem) {
-        // Vermelho = falha ao alocar buffer de imagem
         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x80, 0x00, 0x00, 0x80, 0x00));
         gsKit_queue_exec(gsGlobal);
         while (1) {};
@@ -355,7 +341,7 @@ int main(int argc, char *argv[]) {
 
     int sock_rx = socket(AF_INET, SOCK_DGRAM, 0);
 #if defined(SOL_SOCKET) && defined(SO_RCVBUF)
-    int rcvbuf = 196608;
+    int rcvbuf = 262144;
     setsockopt(sock_rx, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 #endif
     struct sockaddr_in addr_rx;
@@ -372,12 +358,14 @@ int main(int argc, char *argv[]) {
     addr_pc.sin_port = htons(CTRL_PORT);
     addr_pc.sin_addr.s_addr = parse_ipv4(PC_IP);
 
-    // Amarelo = PS2 pronto em 192.168.1.180 (Fase 4), aguardando server.py
+    // Laranja = aguardando primeiro pacote do PC
     gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x70, 0x55, 0x00, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
 
     struct padButtonStatus buttons;
+    int got_first_pkt = 0;
     int got_first_frame = 0;
+    int showed_decode_err = 0;
     int has_asm = 0;
     u16 asm_frame = 0;
     u8 asm_total = 0;
@@ -400,11 +388,10 @@ int main(int argc, char *argv[]) {
     u16 cur_dec_ms = 0;
 
     while (1) {
-        // 1. Drena todos os pacotes UDP na fila e guarda apenas o JPEG completo mais recente
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(sock_rx, &rfds);
-        struct timeval wait_tv = {0, 1000}; // 1 ms max
+        struct timeval wait_tv = {0, 2000};
 
         if (select(sock_rx + 1, &rfds, NULL, NULL, &wait_tv) > 0) {
             while (1) {
@@ -415,6 +402,13 @@ int main(int argc, char *argv[]) {
                     vpkt.pkt_idx < vpkt.total_pkts &&
                     vpkt.payload_len > 0 && vpkt.payload_len <= CHUNK_SIZE &&
                     n == (int)(VIDEO_HDR_SIZE + vpkt.payload_len)) {
+
+                    if (!got_first_pkt) {
+                        got_first_pkt = 1;
+                        // Roxo = pacotes UDP chegando!
+                        gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x60, 0x00, 0x60, 0x80, 0x00));
+                        gsKit_queue_exec(gsGlobal);
+                    }
 
                     int accept = 1;
                     if (!has_asm) {
@@ -479,7 +473,6 @@ int main(int argc, char *argv[]) {
             idle_ticks++;
         }
 
-        // 2. Decodifica o JPEG mais recente e envia para o GS em 32-bit
         int drew = 0;
         if (has_ready) {
             has_ready = 0;
@@ -502,6 +495,7 @@ int main(int argc, char *argv[]) {
 
                 draw_texture(gsGlobal, &tex, aspect_bars);
                 got_first_frame = 1;
+                showed_decode_err = 0;
                 drew = 1;
 
                 u64 t1 = now_us();
@@ -509,8 +503,14 @@ int main(int argc, char *argv[]) {
                     stat_dec_us += (t1 - t0);
                 }
                 stat_frames++;
-            } else if (pixels) {
-                stbi_image_free(pixels);
+            } else {
+                if (pixels) stbi_image_free(pixels);
+                if (!got_first_frame && !showed_decode_err) {
+                    showed_decode_err = 1;
+                    // Ciano = JPEG completo chegou, falha no stbi_load_from_memory
+                    gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x70, 0x70, 0x80, 0x00));
+                    gsKit_queue_exec(gsGlobal);
+                }
             }
         }
 
@@ -524,7 +524,6 @@ int main(int argc, char *argv[]) {
             stat_dec_us = 0;
         }
 
-        // 3. Controle ~60 Hz + atalhos ao vivo
         if (!pad_locked && (idle_ticks % 200 == 0)) {
             pad_locked = try_lock_dualshock();
         }
@@ -538,12 +537,10 @@ int main(int argc, char *argv[]) {
             if (padRead(0, 0, &buttons) != 0) {
                 u16 paddata = 0xFFFF ^ buttons.btns;
 
-                // Sair: L3 + R3 + START
                 if ((paddata & PAD_L3) && (paddata & PAD_R3) && (paddata & PAD_START)) {
                     break;
                 }
 
-                // Alternar Progressive Scan: SELECT + L3 (se em 576p, volta para 480i)
                 int tv_now = ((paddata & PAD_SELECT) && (paddata & PAD_L3));
                 if (tv_now && !prev_toggle_vid) {
                     video_mode = (video_mode == VMODE_480I) ? VMODE_480P : VMODE_480I;
@@ -551,14 +548,10 @@ int main(int argc, char *argv[]) {
                     if (got_first_frame) {
                         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
                         draw_texture(gsGlobal, &tex, aspect_bars);
-                    } else {
-                        gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x70, 0x55, 0x00, 0x80, 0x00));
-                        gsKit_queue_exec(gsGlobal);
                     }
                 }
                 prev_toggle_vid = tv_now;
 
-                // Alternar filtro Linear / Nearest: SELECT + R3
                 int tf_now = ((paddata & PAD_SELECT) && (paddata & PAD_R3));
                 if (tf_now && !prev_toggle_flt) {
                     filter_linear = !filter_linear;
@@ -569,7 +562,6 @@ int main(int argc, char *argv[]) {
                 }
                 prev_toggle_flt = tf_now;
 
-                // Alternar Tela cheia / Barras 4:3: SELECT + R1
                 int ta_now = ((paddata & PAD_SELECT) && (paddata & PAD_R1));
                 if (ta_now && !prev_toggle_asp) {
                     aspect_bars = !aspect_bars;
