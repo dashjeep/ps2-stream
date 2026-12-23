@@ -24,17 +24,14 @@ jobs:
               apt-get update && apt-get install -y make
             fi
           fi
-          echo "=== AMBIENTE ==="
+          echo "=== CAMINHOS ==="
           echo "PS2DEV=$PS2DEV"
           echo "PS2SDK=$PS2SDK"
           echo "GSKIT=$GSKIT"
-          command -v make || true
-          command -v mips64r5900el-ps2-elf-gcc || true
-          command -v bin2c || true
-          if [ -n "$PS2SDK" ]; then
-            ls -la "$PS2SDK/bin" 2>/dev/null || true
-            ls -la "$PS2SDK/iop/irx" 2>/dev/null | grep -E "ps2dev9|netman|smap" || true
-          fi
+          ls -la "$PS2SDK/bin/bin2c" 2>/dev/null || echo "AVISO: bin2c nao encontrado em PS2SDK/bin"
+          ls -la "$PS2SDK/iop/irx" 2>/dev/null | grep -E "ps2dev9|netman|smap" || echo "AVISO: IRX ausente"
+          ls -la "$PS2SDK/ee/lib" 2>/dev/null | grep -E "libps2ip|libnetman|libpad|libpatches" || true
+          ls -la "$GSKIT/lib" 2>/dev/null | grep -E "gskit|dmakit" || true
 
       - name: Compilar PStream.elf
         working-directory: cliente_ps2
