@@ -15,23 +15,15 @@ jobs:
       - name: Baixar código do repositório
         uses: actions/checkout@v4
 
-      - name: Instalar make e checar ambiente
+      - name: Instalar dependências e baixar stb_image.h
         run: |
-          if ! command -v make >/dev/null 2>&1; then
-            if command -v apk >/dev/null 2>&1; then
-              apk add --no-cache make
-            elif command -v apt-get >/dev/null 2>&1; then
-              apt-get update && apt-get install -y make
-            fi
+          if command -v apk >/dev/null 2>&1; then
+            apk add --no-cache make curl ca-certificates
+          elif command -v apt-get >/dev/null 2>&1; then
+            apt-get update && apt-get install -y make curl ca-certificates
           fi
-          echo "=== CAMINHOS ==="
-          echo "PS2DEV=$PS2DEV"
-          echo "PS2SDK=$PS2SDK"
-          echo "GSKIT=$GSKIT"
-          ls -la "$PS2SDK/bin/bin2c" 2>/dev/null || echo "AVISO: bin2c nao encontrado em PS2SDK/bin"
-          ls -la "$PS2SDK/iop/irx" 2>/dev/null | grep -E "ps2dev9|netman|smap" || echo "AVISO: IRX ausente"
-          ls -la "$PS2SDK/ee/lib" 2>/dev/null | grep -E "libps2ip|libnetman|libpad|libpatches" || true
-          ls -la "$GSKIT/lib" 2>/dev/null | grep -E "gskit|dmakit" || true
+          curl -fSL -o cliente_ps2/stb_image.h https://raw.githubusercontent.com/nothings/stb/master/stb_image.h
+          ls -lh cliente_ps2/stb_image.h
 
       - name: Compilar PStream.elf
         working-directory: cliente_ps2
