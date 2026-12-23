@@ -6,6 +6,7 @@
 #include <iopcontrol.h>
 #include <sbv_patches.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
 #include <sys/time.h>
@@ -15,6 +16,12 @@
 #include <gsKit.h>
 #include <dmaKit.h>
 
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_NO_STDIO
+#define STBI_NO_FAILURE_STRINGS
+#include "stb_image.h"
+
 extern unsigned char ps2dev9_irx[];
 extern unsigned int size_ps2dev9_irx;
 extern unsigned char netman_irx[];
@@ -22,15 +29,15 @@ extern unsigned int size_netman_irx;
 extern unsigned char smap_irx[];
 extern unsigned int size_smap_irx;
 
-// Fase 2: 512x288 comprimido em BC1 4x4 (73.728 bytes/frame max, 4x mais pixels)
-#define STREAM_W          512
-#define STREAM_H          288
-#define TEX_ALLOC_H       512 // Potencia de 2 para alinhamento seguro no GS
-#define TEX_MEM_BYTES     (STREAM_W * TEX_ALLOC_H * 2) // 524.288 bytes
+// Fase 3: JPEG dinamico ate 640x360 em 32-bit (CT32) + 480p progressivo
+#define MAX_W             640
+#define MAX_H             360
+#define TEX_ALLOC_H       512 // Margem segura em RAM para uploads do GS
+#define TEX_MEM_BYTES     (MAX_W * TEX_ALLOC_H * 4)
 
-#define BLOCKS_X          (STREAM_W / 4)  // 128 blocos de 4x4 por faixa
-#define STRIPS            (STREAM_H / 4)  // 72 faixas de 4 linhas
-#define CHUNK_SIZE        (BLOCKS_X * 8)  // 1.024 bytes por pacote UDP
+#define CHUNK_SIZE        1400
+#define MAX_CHUNKS        250
+#define MAX_JPEG_BYTES    (MAX_CHUNKS * CHUNK_SIZE)
 
 #define PS2_IP            "192.168.1.180"
 #define PS2_MASK          "255.255.255.0"
@@ -40,15 +47,17 @@ extern unsigned int size_smap_irx;
 #define VIDEO_PORT        5555
 #define CTRL_PORT         5556
 
-#define MAGIC_VIDEO_BC1   0x50533257 // "PS2W" (BC1 v2)
+#define MAGIC_VIDEO_JPG   0x5053324A // "PS2J" (Fase 3 JPEG)
 #define MAGIC_CTRL        0x50533243 // "PS2C"
-#define FLAG_END_OF_FRAME 0x01
+#define VIDEO_HDR_SIZE    12
 
 typedef struct __attribute__((packed)) {
     u32 magic;
     u16 frame_id;
     u8  pkt_idx;
-    u8  flags;
+    u8  total_pkts;
+    u16 payload_len;
+    u16 flags;
     u8  payload[CHUNK_SIZE];
 } VideoPacket;
 
@@ -59,18 +68,22 @@ typedef struct __attribute__((packed)) {
     u8  ljoy_v;
     u8  rjoy_h;
     u8  rjoy_v;
-    u8  reserved[6];
+    u16 ps2_fps_x10;
+    u16 dec_ms;
+    u8  mode_480p;
+    u8  reserved;
 } CtrlPacket;
 
 static char padBuf[256] __attribute__((aligned(64)));
-static u8 lerp13[32][32];
+static VideoPacket vpkt __attribute__((aligned(16)));
+static u8 jpg_asm[MAX_JPEG_BYTES] __attribute__((aligned(16)));
+static u8 jpg_ready[MAX_JPEG_BYTES] __attribute__((aligned(16)));
+static u8 got_mask[MAX_CHUNKS];
 
-static void init_lerp13(void) {
-    for (int a = 0; a < 32; a++) {
-        for (int b = 0; b < 32; b++) {
-            lerp13[a][b] = (u8)((2 * a + b + 1) / 3);
-        }
-    }
+static u64 now_us(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (u64)tv.tv_sec * 1000000ULL + (u64)tv.tv_usec;
 }
 
 static u32 parse_ipv4(const char *s) {
@@ -132,8 +145,40 @@ static int try_lock_dualshock(void) {
     return 0;
 }
 
+static void setup_screen(GSGLOBAL *gsGlobal, int use_480p, GSTEXTURE *tex) {
+    gsKit_vram_clear(gsGlobal);
+
+    if (use_480p) {
+        gsGlobal->Mode = GS_MODE_DTV_480P;
+        gsGlobal->Interlace = GS_NONINTERLACED;
+        gsGlobal->Field = GS_FRAME;
+        gsGlobal->Width = 640;
+        gsGlobal->Height = 480;
+    } else {
+        gsGlobal->Mode = GS_MODE_NTSC;
+        gsGlobal->Interlace = GS_INTERLACED;
+        gsGlobal->Field = GS_FIELD;
+        gsGlobal->Width = 640;
+        gsGlobal->Height = 448;
+    }
+
+    gsGlobal->PSM = GS_PSM_CT32;
+    gsGlobal->PSMZ = GS_PSMZ_16S;
+    gsGlobal->DoubleBuffering = GS_SETTING_OFF;
+    gsGlobal->ZBuffering = GS_SETTING_OFF;
+    gsGlobal->PrimAlphaEnable = GS_SETTING_OFF;
+
+    gsKit_init_screen(gsGlobal);
+    gsKit_mode_switch(gsGlobal, GS_ONESHOT);
+
+    tex->Vram = gsKit_vram_alloc(gsGlobal,
+        gsKit_texture_size(MAX_W, MAX_H, GS_PSM_CT32),
+        GSKIT_ALLOC_USERBUFFER);
+}
+
 static void send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
-                      u16 btns, u8 lx, u8 ly, u8 rx, u8 ry) {
+                      u16 btns, u8 lx, u8 ly, u8 rx, u8 ry,
+                      u16 fps_x10, u16 dec_ms, u8 mode_480p) {
     CtrlPacket cpkt;
     memset(&cpkt, 0, sizeof(cpkt));
     cpkt.magic = MAGIC_CTRL;
@@ -142,89 +187,26 @@ static void send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
     cpkt.ljoy_v = ly;
     cpkt.rjoy_h = rx;
     cpkt.rjoy_v = ry;
+    cpkt.ps2_fps_x10 = fps_x10;
+    cpkt.dec_ms = dec_ms;
+    cpkt.mode_480p = mode_480p;
     sendto(sock_tx, &cpkt, sizeof(cpkt), 0,
            (const struct sockaddr *)addr_pc, sizeof(*addr_pc));
 }
 
-static void decode_bc1_strip(u8 strip_idx, const u8 *payload, u16 *frame_buf) {
-    if (strip_idx >= STRIPS) return;
-
-    u16 *row0 = frame_buf + ((u32)strip_idx * 4U * STREAM_W);
-    u16 *row1 = row0 + STREAM_W;
-    u16 *row2 = row1 + STREAM_W;
-    u16 *row3 = row2 + STREAM_W;
-
-    for (int bx = 0; bx < BLOCKS_X; bx++) {
-        const u8 *src = payload + (bx * 8);
-        u16 c0 = (u16)src[0] | ((u16)src[1] << 8);
-        u16 c1 = (u16)src[2] | ((u16)src[3] << 8);
-        int x = bx * 4;
-
-        u16 *d0 = row0 + x;
-        u16 *d1 = row1 + x;
-        u16 *d2 = row2 + x;
-        u16 *d3 = row3 + x;
-
-        if (c0 == c1) {
-            d0[0] = c0; d0[1] = c0; d0[2] = c0; d0[3] = c0;
-            d1[0] = c0; d1[1] = c0; d1[2] = c0; d1[3] = c0;
-            d2[0] = c0; d2[1] = c0; d2[2] = c0; d2[3] = c0;
-            d3[0] = c0; d3[1] = c0; d3[2] = c0; d3[3] = c0;
-            continue;
-        }
-
-        u32 r0 = c0 & 31U;
-        u32 g0 = (c0 >> 5) & 31U;
-        u32 b0 = (c0 >> 10) & 31U;
-
-        u32 r1 = c1 & 31U;
-        u32 g1 = (c1 >> 5) & 31U;
-        u32 b1 = (c1 >> 10) & 31U;
-
-        u16 pal[4];
-        pal[0] = c0;
-        pal[1] = c1;
-        pal[2] = (u16)(0x8000U |
-                       ((u32)lerp13[b0][b1] << 10) |
-                       ((u32)lerp13[g0][g1] << 5) |
-                       (u32)lerp13[r0][r1]);
-        pal[3] = (u16)(0x8000U |
-                       ((u32)lerp13[b1][b0] << 10) |
-                       ((u32)lerp13[g1][g0] << 5) |
-                       (u32)lerp13[r1][r0]);
-
-        u32 bits = (u32)src[4] |
-                   ((u32)src[5] << 8) |
-                   ((u32)src[6] << 16) |
-                   ((u32)src[7] << 24);
-
-        d0[0] = pal[bits & 3U];
-        d0[1] = pal[(bits >> 2) & 3U];
-        d0[2] = pal[(bits >> 4) & 3U];
-        d0[3] = pal[(bits >> 6) & 3U];
-        bits >>= 8;
-
-        d1[0] = pal[bits & 3U];
-        d1[1] = pal[(bits >> 2) & 3U];
-        d1[2] = pal[(bits >> 4) & 3U];
-        d1[3] = pal[(bits >> 6) & 3U];
-        bits >>= 8;
-
-        d2[0] = pal[bits & 3U];
-        d2[1] = pal[(bits >> 2) & 3U];
-        d2[2] = pal[(bits >> 4) & 3U];
-        d2[3] = pal[(bits >> 6) & 3U];
-        bits >>= 8;
-
-        d3[0] = pal[bits & 3U];
-        d3[1] = pal[(bits >> 2) & 3U];
-        d3[2] = pal[(bits >> 4) & 3U];
-        d3[3] = pal[(bits >> 6) & 3U];
-    }
+static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex) {
+    FlushCache(0);
+    gsKit_texture_upload(gsGlobal, tex);
+    gsKit_prim_sprite_texture(gsGlobal, tex,
+        0.0f, 0.0f,
+        0.5f, 0.5f,
+        (float)gsGlobal->Width, (float)gsGlobal->Height,
+        (float)tex->Width - 0.5f, (float)tex->Height - 0.5f,
+        1, GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0x00));
+    gsKit_queue_exec(gsGlobal);
 }
 
 int main(int argc, char *argv[]) {
-    init_lerp13();
     init_iop();
 
     dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC,
@@ -232,36 +214,19 @@ int main(int argc, char *argv[]) {
     dmaKit_chan_init(DMA_CHANNEL_GIF);
 
     GSGLOBAL *gsGlobal = gsKit_init_global();
-    gsGlobal->Mode = GS_MODE_NTSC;
-    gsGlobal->Interlace = GS_INTERLACED;
-    gsGlobal->Field = GS_FIELD;
-    gsGlobal->Width = 640;
-    gsGlobal->Height = 448;
-    gsGlobal->PSM = GS_PSM_CT16S;
-    gsGlobal->PSMZ = GS_PSMZ_16S;
-    gsGlobal->DoubleBuffering = GS_SETTING_OFF;
-    gsGlobal->ZBuffering = GS_SETTING_OFF;
+    GSTEXTURE tex;
+    memset(&tex, 0, sizeof(GSTEXTURE));
+    tex.PSM = GS_PSM_CT32;
+    tex.Filter = GS_FILTER_LINEAR;
+    tex.Mem = (u32 *)memalign(128, TEX_MEM_BYTES);
 
-    gsKit_init_screen(gsGlobal);
-    gsKit_mode_switch(gsGlobal, GS_ONESHOT);
+    int use_480p = 1; // Padrao: 480p progressivo (SELECT + L3 alterna 480p <-> 480i)
+    setup_screen(gsGlobal, use_480p, &tex);
 
     // Azul escuro = subindo rede e controle
     gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x20, 0x60, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
 
-    init_network();
-
-    padInit(0);
-    padPortOpen(0, 0, padBuf);
-    int pad_locked = try_lock_dualshock();
-
-    GSTEXTURE tex;
-    memset(&tex, 0, sizeof(GSTEXTURE));
-    tex.Width = STREAM_W;
-    tex.Height = STREAM_H;
-    tex.PSM = GS_PSM_CT16S;
-    tex.Filter = GS_FILTER_LINEAR;
-    tex.Mem = (u32 *)memalign(128, TEX_MEM_BYTES);
     if (!tex.Mem) {
         // Vermelho = falha ao alocar buffer de imagem
         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x80, 0x00, 0x00, 0x80, 0x00));
@@ -269,13 +234,16 @@ int main(int argc, char *argv[]) {
         while (1) {};
     }
     memset(tex.Mem, 0, TEX_MEM_BYTES);
-    tex.Vram = gsKit_vram_alloc(gsGlobal,
-        gsKit_texture_size(tex.Width, tex.Height, tex.PSM),
-        GSKIT_ALLOC_USERBUFFER);
+
+    init_network();
+
+    padInit(0);
+    padPortOpen(0, 0, padBuf);
+    int pad_locked = try_lock_dualshock();
 
     int sock_rx = socket(AF_INET, SOCK_DGRAM, 0);
 #if defined(SOL_SOCKET) && defined(SO_RCVBUF)
-    int rcvbuf = 131072;
+    int rcvbuf = 196608;
     setsockopt(sock_rx, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 #endif
     struct sockaddr_in addr_rx;
@@ -292,22 +260,33 @@ int main(int argc, char *argv[]) {
     addr_pc.sin_port = htons(CTRL_PORT);
     addr_pc.sin_addr.s_addr = parse_ipv4(PC_IP);
 
-    // Amarelo = PS2 pronto em 192.168.1.180 (Fase 2 BC1), aguardando server.py
+    // Amarelo = PS2 pronto em 192.168.1.180 (Fase 3 JPEG), aguardando server.py
     gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x70, 0x55, 0x00, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
 
-    static VideoPacket vpkt __attribute__((aligned(16)));
     struct padButtonStatus buttons;
-    u16 *frame_buf = (u16 *)tex.Mem;
-
     int got_first_frame = 0;
-    int has_cur_frame = 0;
-    u16 cur_frame = 0;
-    int dirty_any = 0;
+    int has_asm = 0;
+    u16 asm_frame = 0;
+    u8 asm_total = 0;
+    u8 asm_count = 0;
+    u16 asm_last_len = 0;
+
+    int has_ready = 0;
+    u32 ready_bytes = 0;
+
+    int prev_toggle = 0;
     u32 idle_ticks = 0;
 
+    u64 stat_start_us = now_us();
+    u64 last_ctrl_us = stat_start_us;
+    u32 stat_frames = 0;
+    u64 stat_dec_us = 0;
+    u16 cur_fps_x10 = 0;
+    u16 cur_dec_ms = 0;
+
     while (1) {
-        int updated = 0;
+        // 1. Drena todos os pacotes UDP na fila e guarda apenas o JPEG completo mais recente
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(sock_rx, &rfds);
@@ -316,27 +295,61 @@ int main(int argc, char *argv[]) {
         if (select(sock_rx + 1, &rfds, NULL, NULL, &wait_tv) > 0) {
             while (1) {
                 int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), 0, NULL, NULL);
-                if (n == (int)sizeof(VideoPacket) &&
-                    vpkt.magic == MAGIC_VIDEO_BC1 &&
-                    vpkt.pkt_idx < STRIPS) {
-                    if (!has_cur_frame) {
-                        cur_frame = vpkt.frame_id;
-                        has_cur_frame = 1;
-                    } else if (vpkt.frame_id != cur_frame) {
-                        if (dirty_any) {
-                            updated = 1; // Desenha mesmo se pacote final anterior se perdeu
+                if (n >= VIDEO_HDR_SIZE &&
+                    vpkt.magic == MAGIC_VIDEO_JPG &&
+                    vpkt.total_pkts > 0 && vpkt.total_pkts <= MAX_CHUNKS &&
+                    vpkt.pkt_idx < vpkt.total_pkts &&
+                    vpkt.payload_len > 0 && vpkt.payload_len <= CHUNK_SIZE &&
+                    n == (int)(VIDEO_HDR_SIZE + vpkt.payload_len)) {
+
+                    int accept = 1;
+                    if (!has_asm) {
+                        asm_frame = vpkt.frame_id;
+                        asm_total = vpkt.total_pkts;
+                        asm_count = 0;
+                        asm_last_len = 0;
+                        memset(got_mask, 0, asm_total);
+                        has_asm = 1;
+                    } else if (vpkt.frame_id != asm_frame) {
+                        short diff = (short)(vpkt.frame_id - asm_frame);
+                        if (diff < 0 && diff > -1000) {
+                            accept = 0; // Ignora pacote atrasado de quadro antigo
+                        } else {
+                            asm_frame = vpkt.frame_id;
+                            asm_total = vpkt.total_pkts;
+                            asm_count = 0;
+                            asm_last_len = 0;
+                            memset(got_mask, 0, asm_total);
                         }
-                        cur_frame = vpkt.frame_id;
-                        dirty_any = 0;
                     }
 
-                    decode_bc1_strip(vpkt.pkt_idx, vpkt.payload, frame_buf);
-                    dirty_any = 1;
-                    got_first_frame = 1;
+                    if (accept && vpkt.total_pkts == asm_total && !got_mask[vpkt.pkt_idx]) {
+                        if (vpkt.pkt_idx < asm_total - 1 && vpkt.payload_len != CHUNK_SIZE) {
+                            accept = 0;
+                        }
+                    } else {
+                        accept = 0;
+                    }
 
-                    if (vpkt.flags & FLAG_END_OF_FRAME) {
-                        updated = 1;
-                        dirty_any = 0;
+                    if (accept) {
+                        u32 off = (u32)vpkt.pkt_idx * CHUNK_SIZE;
+                        memcpy(jpg_asm + off, vpkt.payload, vpkt.payload_len);
+                        got_mask[vpkt.pkt_idx] = 1;
+                        asm_count++;
+                        if (vpkt.pkt_idx == asm_total - 1) {
+                            asm_last_len = vpkt.payload_len;
+                        }
+
+                        if (asm_count == asm_total && asm_last_len > 0) {
+                            u32 total_bytes = ((u32)(asm_total - 1) * CHUNK_SIZE) + asm_last_len;
+                            if (total_bytes <= MAX_JPEG_BYTES) {
+                                memcpy(jpg_ready, jpg_asm, total_bytes);
+                                ready_bytes = total_bytes;
+                                has_ready = 1;
+                            }
+                            has_asm = 0;
+                            asm_count = 0;
+                        }
                     }
                 }
 
@@ -352,44 +365,97 @@ int main(int argc, char *argv[]) {
             idle_ticks++;
         }
 
-        // Upload imediato para o GS sem bloquear em VSync (menor atraso possivel)
-        if (updated) {
+        // 2. Decodifica o JPEG mais recente e envia para o GS em 32-bit
+        int drew = 0;
+        if (has_ready) {
+            has_ready = 0;
             idle_ticks = 0;
-            FlushCache(0);
-            gsKit_texture_upload(gsGlobal, &tex);
-            gsKit_prim_sprite_texture(gsGlobal, &tex,
-                0.0f, 0.0f,
-                0.5f, 0.5f,
-                (float)gsGlobal->Width, (float)gsGlobal->Height,
-                (float)tex.Width - 0.5f, (float)tex.Height - 0.5f,
-                1, GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0x00));
-            gsKit_queue_exec(gsGlobal);
+
+            u64 t0 = now_us();
+            int jw = 0, jh = 0, comp = 0;
+            unsigned char *pixels = stbi_load_from_memory(
+                jpg_ready, (int)ready_bytes, &jw, &jh, &comp, 4);
+
+            if (pixels && jw > 0 && jw <= MAX_W && jh > 0 && jh <= MAX_H) {
+                memcpy(tex.Mem, pixels, (size_t)jw * (size_t)jh * 4U);
+                stbi_image_free(pixels);
+
+                tex.Width = (u32)jw;
+                tex.Height = (u32)jh;
+                tex.TBW = (u32)((jw + 63) / 64);
+                tex.PSM = GS_PSM_CT32;
+                tex.Filter = GS_FILTER_LINEAR;
+
+                draw_texture(gsGlobal, &tex);
+                got_first_frame = 1;
+                drew = 1;
+
+                u64 t1 = now_us();
+                if (t1 >= t0 && (t1 - t0) < 5000000ULL) {
+                    stat_dec_us += (t1 - t0);
+                }
+                stat_frames++;
+            } else if (pixels) {
+                stbi_image_free(pixels);
+            }
         }
 
+        // Atualiza metricas enviadas de volta ao PC a cada 1 segundo
+        u64 t_now = now_us();
+        if (t_now >= stat_start_us && (t_now - stat_start_us) >= 1000000ULL) {
+            u64 dt = t_now - stat_start_us;
+            cur_fps_x10 = (u16)((stat_frames * 10000000ULL) / dt);
+            cur_dec_ms = stat_frames > 0 ? (u16)((stat_dec_us / stat_frames) / 1000ULL) : 0;
+            stat_start_us = t_now;
+            stat_frames = 0;
+            stat_dec_us = 0;
+        }
+
+        // 3. Controle a ~60 Hz + atalhos (L3+R3+START sair | SELECT+L3 alternar 480p/480i)
         if (!pad_locked && (idle_ticks % 200 == 0)) {
             pad_locked = try_lock_dualshock();
         }
 
-        // Controle em ~60 Hz: envia em todo frame desenhado ou a cada ~16 ms se ocioso
-        int send_now = updated || (idle_ticks > 0 && (idle_ticks % 8 == 0));
+        int send_now = drew ||
+                       (t_now > last_ctrl_us && (t_now - last_ctrl_us) >= 16000ULL) ||
+                       (idle_ticks > 0 && (idle_ticks % 8 == 0));
+
         int state = padGetState(0, 0);
         if (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1) {
             if (padRead(0, 0, &buttons) != 0) {
                 u16 paddata = 0xFFFF ^ buttons.btns;
 
-                // Atalho L3 + R3 + START encerra o app
+                // Sair: L3 + R3 + START
                 if ((paddata & PAD_L3) && (paddata & PAD_R3) && (paddata & PAD_START)) {
                     break;
                 }
 
+                // Alternar 480p <-> 480i ao vivo: SELECT + L3
+                int toggle_now = ((paddata & PAD_SELECT) && (paddata & PAD_L3));
+                if (toggle_now && !prev_toggle) {
+                    use_480p = !use_480p;
+                    setup_screen(gsGlobal, use_480p, &tex);
+                    if (got_first_frame) {
+                        draw_texture(gsGlobal, &tex);
+                    } else {
+                        gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x70, 0x55, 0x00, 0x80, 0x00));
+                        gsKit_queue_exec(gsGlobal);
+                    }
+                }
+                prev_toggle = toggle_now;
+
                 if (send_now) {
+                    last_ctrl_us = t_now;
                     send_ctrl(sock_tx, &addr_pc, paddata,
                               buttons.ljoy_h, buttons.ljoy_v,
-                              buttons.rjoy_h, buttons.rjoy_v);
+                              buttons.rjoy_h, buttons.rjoy_v,
+                              cur_fps_x10, cur_dec_ms, (u8)use_480p);
                 }
             }
         } else if (!got_first_frame && send_now) {
-            send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128);
+            last_ctrl_us = t_now;
+            send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
+                      cur_fps_x10, cur_dec_ms, (u8)use_480p);
         }
     }
 
