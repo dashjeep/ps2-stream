@@ -3,9 +3,11 @@ EE_OBJS = main.o irx_ps2dev9.o irx_netman.o irx_smap.o
 
 EE_INCS += -I$(GSKIT)/include -I$(PS2SDK)/ee/include -I$(PS2SDK)/common/include
 EE_LDFLAGS += -L$(GSKIT)/lib -L$(PS2SDK)/ee/lib
-EE_LIBS = -lgskit -ldmakit -lpad -lps2ip -lnetman -lpatches -lc -lkernel
+EE_LIBS = -lgskit -ldmakit -lpad -lps2ip -lnetman -lpatches -lm -lc -lkernel
 
 BIN2C = $(PS2SDK)/bin/bin2c
+
+.PHONY: all clean
 
 all: $(EE_BIN)
 
