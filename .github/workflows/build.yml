@@ -1,0 +1,26 @@
+name: Build PS2 PStream ELF
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ps2dev/ps2dev:latest
+
+    steps:
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Compilar PStream.elf
+        working-directory: cliente_ps2
+        run: make clean && make
+
+      - name: Publicar PStream.elf para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: PStream-ELF
+          path: cliente_ps2/PStream.elf
