@@ -12,6 +12,7 @@
 #include <malloc.h>
 #include <sys/time.h>
 #include <libpad.h>
+#include <audsrv.h>
 #include <netman.h>
 #include <ps2ip.h>
 #include <gsKit.h>
@@ -29,14 +30,17 @@ extern unsigned char netman_irx[];
 extern unsigned int size_netman_irx;
 extern unsigned char smap_irx[];
 extern unsigned int size_smap_irx;
+extern unsigned char audsrv_irx[];
+extern unsigned int size_audsrv_irx;
 
+// Fase 5: Resolucao DVD (ate 640x480) + Audio PCM + Retorno para APP_LUNA/LUNA.ELF
 #define MAX_W             640
-#define MAX_H             360
+#define MAX_H             480
 #define TEX_ALLOC_H       512
 #define TEX_MEM_BYTES     (MAX_W * TEX_ALLOC_H * 4)
 
 #define CHUNK_SIZE        1024
-#define MAX_CHUNKS        320
+#define MAX_CHUNKS        360
 #define MAX_JPEG_BYTES    (MAX_CHUNKS * CHUNK_SIZE)
 
 #define PS2_IP            "192.168.1.180"
@@ -46,10 +50,16 @@ extern unsigned int size_smap_irx;
 
 #define VIDEO_PORT        5555
 #define CTRL_PORT         5556
+#define AUDIO_PORT        5557
 
 #define MAGIC_VIDEO_JPG   0x5053324A // "PS2J"
 #define MAGIC_CTRL        0x50533243 // "PS2C"
+#define MAGIC_AUDIO_PCM   0x50533241 // "PS2A"
 #define VIDEO_HDR_SIZE    12
+#define AUDIO_HDR_SIZE    4
+
+#define AUDIO_FREQ        22050
+#define AUDIO_BUF_MAX     4096
 
 #define VMODE_480I        0
 #define VMODE_480P        1
@@ -80,9 +90,11 @@ typedef struct __attribute__((packed)) {
 
 static char padBuf[256] __attribute__((aligned(64)));
 static VideoPacket vpkt __attribute__((aligned(16)));
+static u8 apkt[AUDIO_HDR_SIZE + AUDIO_BUF_MAX] __attribute__((aligned(16)));
 static u8 jpg_asm[MAX_JPEG_BYTES] __attribute__((aligned(16)));
 static u8 jpg_ready[MAX_JPEG_BYTES] __attribute__((aligned(16)));
 static u8 got_mask[MAX_CHUNKS];
+static int audio_ok = 0;
 
 static u64 now_us(void) {
     struct timeval tv;
@@ -131,11 +143,28 @@ static void init_iop(void) {
 
     SifLoadModule("rom0:SIO2MAN", 0, NULL);
     SifLoadModule("rom0:PADMAN", 0, NULL);
+    SifLoadModule("rom0:LIBSD", 0, NULL);
 
     int ret;
+    SifExecModuleBuffer(audsrv_irx, size_audsrv_irx, 0, NULL, &ret);
     SifExecModuleBuffer(ps2dev9_irx, size_ps2dev9_irx, 0, NULL, &ret);
     SifExecModuleBuffer(netman_irx, size_netman_irx, 0, NULL, &ret);
     SifExecModuleBuffer(smap_irx, size_smap_irx, 0, NULL, &ret);
+}
+
+static void init_audio(void) {
+    if (audsrv_init() != 0) {
+        audio_ok = 0;
+        return;
+    }
+    struct audsrv_fmt_t fmt;
+    fmt.bits = 16;
+    fmt.freq = AUDIO_FREQ;
+    fmt.channels = 2;
+    if (audsrv_set_format(&fmt) == 0) {
+        audsrv_set_volume(MAX_VOLUME);
+        audio_ok = 1;
+    }
 }
 
 static void init_network(void) {
@@ -164,19 +193,20 @@ static int ask_video_mode(int *pad_locked) {
     scr_clear();
     scr_setXY(2, 2);
     scr_printf("==============================================\n");
-    scr_printf("         PStream PS2 - Fase 4 (Diagnostico)   \n");
+    scr_printf("     PStream PS2 - Fase 5 (DVD + Audio)       \n");
     scr_printf("==============================================\n\n");
     scr_printf("  IP do PS2: %s   ->   PC: %s\n\n", PS2_IP, PC_IP);
     scr_printf("  Ativar Progressive Scan?\n\n");
-    scr_printf("    [ X ] SIM  - 480p progressivo\n");
+    scr_printf("    [ X ] SIM  - 480p progressivo (mais nitido)\n");
     scr_printf("    [ O ] NAO  - 480i padrao (mais seguro)\n");
 #ifdef GS_MODE_DTV_576P
     scr_printf("    [^ ] 576p  - PAL progressivo (experimental)\n");
 #endif
-    scr_printf("\n  Cores de diagnostico:\n");
-    scr_printf("    LARANJA : Aguardando pacotes do PC\n");
-    scr_printf("    ROXO    : Recebendo pacotes (sem frame cheio)\n");
-    scr_printf("    CIANO   : Frame chegou, falha ao decodificar\n\n");
+    scr_printf("\n  Atalhos:\n");
+    scr_printf("    SELECT + L3     : Alternar 480p / 480i\n");
+    scr_printf("    SELECT + R3     : Filtro Nitido / Suave\n");
+    scr_printf("    SELECT + R1     : Tela Cheia / Barras 4:3\n");
+    scr_printf("    L3 + R3 + START : Voltar para o LUNA\n\n");
     scr_printf("  Aguardando controle na Porta 1...\n");
 
     sleep_ms(300);
@@ -302,6 +332,22 @@ static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_bars) {
     gsKit_queue_exec(gsGlobal);
 }
 
+static void exit_to_luna(void) {
+    if (audio_ok) {
+        audsrv_stop_audio();
+        audsrv_quit();
+    }
+    ps2ipDeinit();
+    NetManDeinit();
+    padPortClose(0, 0);
+    SifExitRpc();
+
+    // Tenta abrir o LUNA no Memory Card (maiusculo e minusculo)
+    LoadExecPS2("mc0:/APP_LUNA/LUNA.ELF", 0, NULL);
+    LoadExecPS2("mc0:/app_luna/luna.elf", 0, NULL);
+    LoadExecPS2("mc0:/BOOT/BOOT.ELF", 0, NULL);
+}
+
 int main(int argc, char *argv[]) {
     init_iop();
 
@@ -310,7 +356,7 @@ int main(int argc, char *argv[]) {
     int pad_locked = try_lock_dualshock();
 
     int video_mode = ask_video_mode(&pad_locked);
-    int filter_linear = 1;
+    int filter_linear = 0; // Padrao: NEAREST (texto bem mais nitido)
     int aspect_bars = 0;
 
     dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC,
@@ -321,12 +367,12 @@ int main(int argc, char *argv[]) {
     GSTEXTURE tex;
     memset(&tex, 0, sizeof(GSTEXTURE));
     tex.PSM = GS_PSM_CT32;
-    tex.Filter = GS_FILTER_LINEAR;
+    tex.Filter = GS_FILTER_NEAREST;
     tex.Mem = (u32 *)memalign(128, TEX_MEM_BYTES);
 
     setup_screen(gsGlobal, video_mode, &tex);
 
-    // Azul escuro = subindo rede
+    // Azul escuro = subindo audio e rede
     gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x20, 0x60, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
 
@@ -337,6 +383,7 @@ int main(int argc, char *argv[]) {
     }
     memset(tex.Mem, 0, TEX_MEM_BYTES);
 
+    init_audio();
     init_network();
 
     int sock_rx = socket(AF_INET, SOCK_DGRAM, 0);
@@ -350,6 +397,14 @@ int main(int argc, char *argv[]) {
     addr_rx.sin_port = htons(VIDEO_PORT);
     addr_rx.sin_addr.s_addr = htonl(INADDR_ANY);
     bind(sock_rx, (struct sockaddr *)&addr_rx, sizeof(addr_rx));
+
+    int sock_aud = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in addr_aud;
+    memset(&addr_aud, 0, sizeof(addr_aud));
+    addr_aud.sin_family = AF_INET;
+    addr_aud.sin_port = htons(AUDIO_PORT);
+    addr_aud.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind(sock_aud, (struct sockaddr *)&addr_aud, sizeof(addr_aud));
 
     int sock_tx = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in addr_pc;
@@ -387,86 +442,111 @@ int main(int argc, char *argv[]) {
     u16 cur_fps_x10 = 0;
     u16 cur_dec_ms = 0;
 
+    int max_fd = (sock_rx > sock_aud) ? sock_rx : sock_aud;
+
     while (1) {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(sock_rx, &rfds);
+        FD_SET(sock_aud, &rfds);
         struct timeval wait_tv = {0, 2000};
 
-        if (select(sock_rx + 1, &rfds, NULL, NULL, &wait_tv) > 0) {
-            while (1) {
-                int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), 0, NULL, NULL);
-                if (n >= VIDEO_HDR_SIZE &&
-                    vpkt.magic == MAGIC_VIDEO_JPG &&
-                    vpkt.total_pkts > 0 && vpkt.total_pkts <= MAX_CHUNKS &&
-                    vpkt.pkt_idx < vpkt.total_pkts &&
-                    vpkt.payload_len > 0 && vpkt.payload_len <= CHUNK_SIZE &&
-                    n == (int)(VIDEO_HDR_SIZE + vpkt.payload_len)) {
-
-                    if (!got_first_pkt) {
-                        got_first_pkt = 1;
-                        // Roxo = pacotes UDP chegando!
-                        gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x60, 0x00, 0x60, 0x80, 0x00));
-                        gsKit_queue_exec(gsGlobal);
+        if (select(max_fd + 1, &rfds, NULL, NULL, &wait_tv) > 0) {
+            // 1. Drena audio primeiro para nao picotar o som
+            if (FD_ISSET(sock_aud, &rfds)) {
+                while (1) {
+                    int na = recvfrom(sock_aud, apkt, sizeof(apkt), 0, NULL, NULL);
+                    if (audio_ok && na > AUDIO_HDR_SIZE) {
+                        u32 magic = *(u32 *)apkt;
+                        if (magic == MAGIC_AUDIO_PCM) {
+                            audsrv_play_audio((const char *)(apkt + AUDIO_HDR_SIZE), na - AUDIO_HDR_SIZE);
+                        }
                     }
+                    fd_set peek_a;
+                    FD_ZERO(&peek_a);
+                    FD_SET(sock_aud, &peek_a);
+                    struct timeval zero = {0, 0};
+                    if (select(sock_aud + 1, &peek_a, NULL, NULL, &zero) <= 0) {
+                        break;
+                    }
+                }
+            }
 
-                    int accept = 1;
-                    if (!has_asm) {
-                        asm_frame = vpkt.frame_id;
-                        asm_total = vpkt.total_pkts;
-                        asm_count = 0;
-                        asm_last_len = 0;
-                        memset(got_mask, 0, asm_total);
-                        has_asm = 1;
-                    } else if (vpkt.frame_id != asm_frame) {
-                        short diff = (short)(vpkt.frame_id - asm_frame);
-                        if (diff < 0 && diff > -1000) {
-                            accept = 0;
-                        } else {
+            // 2. Drena pacotes de video
+            if (FD_ISSET(sock_rx, &rfds)) {
+                while (1) {
+                    int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), 0, NULL, NULL);
+                    if (n >= VIDEO_HDR_SIZE &&
+                        vpkt.magic == MAGIC_VIDEO_JPG &&
+                        vpkt.total_pkts > 0 && vpkt.total_pkts <= MAX_CHUNKS &&
+                        vpkt.pkt_idx < vpkt.total_pkts &&
+                        vpkt.payload_len > 0 && vpkt.payload_len <= CHUNK_SIZE &&
+                        n == (int)(VIDEO_HDR_SIZE + vpkt.payload_len)) {
+
+                        if (!got_first_pkt) {
+                            got_first_pkt = 1;
+                            gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x60, 0x00, 0x60, 0x80, 0x00));
+                            gsKit_queue_exec(gsGlobal);
+                        }
+
+                        int accept = 1;
+                        if (!has_asm) {
                             asm_frame = vpkt.frame_id;
                             asm_total = vpkt.total_pkts;
                             asm_count = 0;
                             asm_last_len = 0;
                             memset(got_mask, 0, asm_total);
+                            has_asm = 1;
+                        } else if (vpkt.frame_id != asm_frame) {
+                            short diff = (short)(vpkt.frame_id - asm_frame);
+                            if (diff < 0 && diff > -1000) {
+                                accept = 0;
+                            } else {
+                                asm_frame = vpkt.frame_id;
+                                asm_total = vpkt.total_pkts;
+                                asm_count = 0;
+                                asm_last_len = 0;
+                                memset(got_mask, 0, asm_total);
+                            }
                         }
-                    }
 
-                    if (accept && vpkt.total_pkts == asm_total && !got_mask[vpkt.pkt_idx]) {
-                        if (vpkt.pkt_idx < asm_total - 1 && vpkt.payload_len != CHUNK_SIZE) {
+                        if (accept && vpkt.total_pkts == asm_total && !got_mask[vpkt.pkt_idx]) {
+                            if (vpkt.pkt_idx < asm_total - 1 && vpkt.payload_len != CHUNK_SIZE) {
+                                accept = 0;
+                            }
+                        } else {
                             accept = 0;
                         }
-                    } else {
-                        accept = 0;
-                    }
 
-                    if (accept) {
-                        u32 off = (u32)vpkt.pkt_idx * CHUNK_SIZE;
-                        memcpy(jpg_asm + off, vpkt.payload, vpkt.payload_len);
-                        got_mask[vpkt.pkt_idx] = 1;
-                        asm_count++;
-                        if (vpkt.pkt_idx == asm_total - 1) {
-                            asm_last_len = vpkt.payload_len;
-                        }
-
-                        if (asm_count == asm_total && asm_last_len > 0) {
-                            u32 total_bytes = ((u32)(asm_total - 1) * CHUNK_SIZE) + asm_last_len;
-                            if (total_bytes <= MAX_JPEG_BYTES) {
-                                memcpy(jpg_ready, jpg_asm, total_bytes);
-                                ready_bytes = total_bytes;
-                                has_ready = 1;
+                        if (accept) {
+                            u32 off = (u32)vpkt.pkt_idx * CHUNK_SIZE;
+                            memcpy(jpg_asm + off, vpkt.payload, vpkt.payload_len);
+                            got_mask[vpkt.pkt_idx] = 1;
+                            asm_count++;
+                            if (vpkt.pkt_idx == asm_total - 1) {
+                                asm_last_len = vpkt.payload_len;
                             }
-                            has_asm = 0;
-                            asm_count = 0;
+
+                            if (asm_count == asm_total && asm_last_len > 0) {
+                                u32 total_bytes = ((u32)(asm_total - 1) * CHUNK_SIZE) + asm_last_len;
+                                if (total_bytes <= MAX_JPEG_BYTES) {
+                                    memcpy(jpg_ready, jpg_asm, total_bytes);
+                                    ready_bytes = total_bytes;
+                                    has_ready = 1;
+                                }
+                                has_asm = 0;
+                                asm_count = 0;
+                            }
                         }
                     }
-                }
 
-                fd_set peek;
-                FD_ZERO(&peek);
-                FD_SET(sock_rx, &peek);
-                struct timeval zero = {0, 0};
-                if (select(sock_rx + 1, &peek, NULL, NULL, &zero) <= 0) {
-                    break;
+                    fd_set peek_v;
+                    FD_ZERO(&peek_v);
+                    FD_SET(sock_rx, &peek_v);
+                    struct timeval zero = {0, 0};
+                    if (select(sock_rx + 1, &peek_v, NULL, NULL, &zero) <= 0) {
+                        break;
+                    }
                 }
             }
         } else {
@@ -507,7 +587,6 @@ int main(int argc, char *argv[]) {
                 if (pixels) stbi_image_free(pixels);
                 if (!got_first_frame && !showed_decode_err) {
                     showed_decode_err = 1;
-                    // Ciano = JPEG completo chegou, falha no stbi_load_from_memory
                     gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x70, 0x70, 0x80, 0x00));
                     gsKit_queue_exec(gsGlobal);
                 }
@@ -537,6 +616,7 @@ int main(int argc, char *argv[]) {
             if (padRead(0, 0, &buttons) != 0) {
                 u16 paddata = 0xFFFF ^ buttons.btns;
 
+                // Sair e voltar para o LUNA no Memory Card
                 if ((paddata & PAD_L3) && (paddata & PAD_R3) && (paddata & PAD_START)) {
                     break;
                 }
@@ -589,9 +669,8 @@ int main(int argc, char *argv[]) {
 
     free(tex.Mem);
     lwip_close(sock_rx);
+    lwip_close(sock_aud);
     lwip_close(sock_tx);
-    ps2ipDeinit();
-    NetManDeinit();
-    SifExitRpc();
+    exit_to_luna();
     return 0;
 }
