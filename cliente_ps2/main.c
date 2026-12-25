@@ -1633,4 +1633,13 @@ int main(int argc, char *argv[]) {
         if (audio_ok) {
             audsrv_stop_audio();
         }
-        if (
+        if (gs_active && gsGlobal != NULL) {
+            gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
+            gsKit_queue_exec(gsGlobal);
+            sleep_ms(40);
+        }
+        sleep_ms(120);
+    }
+
+    return 0;
+}
