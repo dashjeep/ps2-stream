@@ -37,14 +37,14 @@ extern unsigned int size_smap_irx;
 extern unsigned char audsrv_irx[];
 extern unsigned int size_audsrv_irx;
 
-// Fase 6: Nitidez 4:2:0 + Zero-Copy + Audio 24kHz sem fragmentacao/atraso
+// Fase 6.1: Mesmo protocolo da Fase 6 (Zero-Copy + Audio 24kHz) + Rede segura + Diagnostico na TV
 #define MAX_W             640
 #define MAX_H             480
 #define TEX_ALLOC_H       512
 #define TEX_MEM_BYTES     (MAX_W * TEX_ALLOC_H * 4)
 
 #define CHUNK_SIZE        1400
-#define MAX_CHUNKS        250 // cabe em u8 (0..255) -> ate 350 KB por JPEG
+#define MAX_CHUNKS        250
 #define MAX_JPEG_BYTES    (MAX_CHUNKS * CHUNK_SIZE)
 
 #define PS2_IP            "192.168.1.180"
@@ -64,12 +64,18 @@ extern unsigned int size_audsrv_irx;
 
 #define AUDIO_FREQ        24000
 #define AUDIO_BUF_MAX     1400
-#define MAX_AUD_SLOTS     6     // guarda no maximo ~80 ms (6 x 13.3 ms)
-#define MAX_AUD_QUEUED    7680  // teto de ~80 ms dentro do IOP (96 bytes/ms)
+#define MAX_AUD_SLOTS     6
+#define MAX_AUD_QUEUED    7680
 
 #define VMODE_480I        0
 #define VMODE_480P        1
 #define VMODE_576P        2
+
+#ifdef MSG_DONTWAIT
+#define RECV_FLAGS        MSG_DONTWAIT
+#else
+#define RECV_FLAGS        0
+#endif
 
 typedef struct __attribute__((packed)) {
     u32 magic;
@@ -104,14 +110,12 @@ static char padBuf[256] __attribute__((aligned(64)));
 static VideoPacket vpkt __attribute__((aligned(16)));
 static u8 apkt[AUDIO_HDR_SIZE + AUDIO_BUF_MAX] __attribute__((aligned(16)));
 
-// Double buffer por troca de ponteiro (sem memcpy do JPEG inteiro)
 static u8 jpg_buf0[MAX_JPEG_BYTES] __attribute__((aligned(16)));
 static u8 jpg_buf1[MAX_JPEG_BYTES] __attribute__((aligned(16)));
 static u8 *jpg_asm = jpg_buf0;
 static u8 *jpg_ready = jpg_buf1;
 static u8 got_mask[MAX_CHUNKS];
 
-// Anel curto de audio para impedir atraso acumulado
 static AudSlot aud_ring[MAX_AUD_SLOTS] __attribute__((aligned(16)));
 static int aud_head = 0;
 static int aud_count = 0;
@@ -119,6 +123,24 @@ static int aud_has_seq = 0;
 static u16 aud_last_rx_seq = 0;
 static int audio_ok = 0;
 static int audio_mute = 0;
+
+// Diagnostico de boot/rede
+static int mod_id_aud = -99, mod_ret_aud = -99;
+static int mod_id_dev9 = -99, mod_ret_dev9 = -99;
+static int mod_id_netman = -99, mod_ret_netman = -99;
+static int mod_id_smap = -99, mod_ret_smap = -99;
+static int link_status = -1;
+
+static u32 diag_ctrl_tx = 0;
+static int diag_ctrl_last = 0;
+static u32 diag_vid_rx = 0;
+static u32 diag_vid_ok = 0;
+static u32 diag_vid_frames_done = 0;
+static u32 diag_dec_err = 0;
+static int diag_last_vid_len = 0;
+static u32 diag_last_vid_magic = 0;
+static u32 diag_aud_rx = 0;
+static u32 diag_aud_ok = 0;
 
 static u64 now_us(void) {
     struct timeval tv;
@@ -154,6 +176,27 @@ static u32 parse_ipv4(const char *s) {
     return out;
 }
 
+static int sock_readable(int fd, int timeout_us) {
+    if (fd < 0) {
+        return 0;
+    }
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    struct timeval tv;
+    tv.tv_sec = timeout_us / 1000000;
+    tv.tv_usec = timeout_us % 1000000;
+    return (select(fd + 1, &rfds, NULL, NULL, &tv) > 0) ? 1 : 0;
+}
+
+static int check_eth_link(void) {
+#if defined(NETMAN_NETIF_IOCTL_GET_LINK_STATUS)
+    return NetManIoctl(NETMAN_NETIF_IOCTL_GET_LINK_STATUS, NULL, 0, NULL, 0);
+#else
+    return -1;
+#endif
+}
+
 static void init_iop(void) {
     SifInitRpc(0);
     while (!SifIopReset("", 0)) {};
@@ -169,11 +212,10 @@ static void init_iop(void) {
     SifLoadModule("rom0:PADMAN", 0, NULL);
     SifLoadModule("rom0:LIBSD", 0, NULL);
 
-    int ret;
-    SifExecModuleBuffer(audsrv_irx, size_audsrv_irx, 0, NULL, &ret);
-    SifExecModuleBuffer(ps2dev9_irx, size_ps2dev9_irx, 0, NULL, &ret);
-    SifExecModuleBuffer(netman_irx, size_netman_irx, 0, NULL, &ret);
-    SifExecModuleBuffer(smap_irx, size_smap_irx, 0, NULL, &ret);
+    mod_id_aud = SifExecModuleBuffer(audsrv_irx, size_audsrv_irx, 0, NULL, &mod_ret_aud);
+    mod_id_dev9 = SifExecModuleBuffer(ps2dev9_irx, size_ps2dev9_irx, 0, NULL, &mod_ret_dev9);
+    mod_id_netman = SifExecModuleBuffer(netman_irx, size_netman_irx, 0, NULL, &mod_ret_netman);
+    mod_id_smap = SifExecModuleBuffer(smap_irx, size_smap_irx, 0, NULL, &mod_ret_smap);
 }
 
 static void init_audio(void) {
@@ -198,35 +240,61 @@ static void init_network(void) {
     gw.addr = parse_ipv4(PS2_GW);
 
     ps2ipInit(&ip, &nm, &gw);
+
+    // Da tempo para o PHY/cabo subir antes de abrir/enviar UDP
+    int tries = 0;
+    while (tries < 20) {
+        link_status = check_eth_link();
+#if defined(NETMAN_NETIF_ETH_LINK_STATE_UP)
+        if (link_status == NETMAN_NETIF_ETH_LINK_STATE_UP) {
+            break;
+        }
+#else
+        if (tries >= 6) {
+            break;
+        }
+#endif
+        sleep_ms(200);
+        tries++;
+    }
 }
 
-static void pump_audio(int sock_aud) {
+static void pump_audio(int sock_aud, int play_enabled) {
+    if (sock_aud < 0) {
+        return;
+    }
+
     int guard = 0;
-    while (guard++ < 32) {
-        fd_set peek_a;
-        FD_ZERO(&peek_a);
-        FD_SET(sock_aud, &peek_a);
-        struct timeval zero = {0, 0};
-        if (select(sock_aud + 1, &peek_a, NULL, NULL, &zero) <= 0) {
+    while (guard++ < 16) {
+        if (!sock_readable(sock_aud, 0)) {
             break;
         }
 
-        int na = recvfrom(sock_aud, apkt, sizeof(apkt), 0, NULL, NULL);
+        int na = recvfrom(sock_aud, apkt, sizeof(apkt), RECV_FLAGS, NULL, NULL);
         if (na <= 0) {
             break;
         }
-        if (!audio_ok || audio_mute || na < AUDIO_HDR_SIZE) {
+        diag_aud_rx++;
+
+        if (na < AUDIO_HDR_SIZE) {
             continue;
         }
 
-        u32 magic = *(u32 *)apkt;
-        u16 seq = *(u16 *)(apkt + 4);
-        u16 plen = *(u16 *)(apkt + 6);
+        u32 magic = 0;
+        u16 seq = 0, plen = 0;
+        memcpy(&magic, apkt, 4);
+        memcpy(&seq, apkt + 4, 2);
+        memcpy(&plen, apkt + 6, 2);
 
         if (magic != MAGIC_AUDIO_PCM ||
             plen == 0 || plen > AUDIO_BUF_MAX ||
             (plen & 3U) != 0 ||
             na != (int)(AUDIO_HDR_SIZE + plen)) {
+            continue;
+        }
+        diag_aud_ok++;
+
+        if (!play_enabled || !audio_ok || audio_mute) {
             continue;
         }
 
@@ -240,7 +308,6 @@ static void pump_audio(int sock_aud) {
         aud_has_seq = 1;
 
         if (aud_count == MAX_AUD_SLOTS) {
-            // Descarta o mais antigo para o atraso nunca crescer
             aud_head = (aud_head + 1) % MAX_AUD_SLOTS;
             aud_count--;
         }
@@ -251,7 +318,7 @@ static void pump_audio(int sock_aud) {
         aud_count++;
     }
 
-    if (!audio_ok || audio_mute) {
+    if (!play_enabled || !audio_ok || audio_mute) {
         aud_head = 0;
         aud_count = 0;
         return;
@@ -290,7 +357,7 @@ static int ask_video_mode(int *pad_locked) {
     scr_clear();
     scr_setXY(2, 2);
     scr_printf("==============================================\n");
-    scr_printf("  PStream PS2 - Fase 6 (Zero-Copy + Audio)    \n");
+    scr_printf("  PStream PS2 - Fase 6.1 (Diagnostico + Audio)\n");
     scr_printf("==============================================\n\n");
     scr_printf("  IP do PS2: %s   ->   PC: %s\n\n", PS2_IP, PC_IP);
     scr_printf("  Ativar Progressive Scan?\n\n");
@@ -393,9 +460,12 @@ static void setup_screen(GSGLOBAL *gsGlobal, int video_mode, GSTEXTURE *tex) {
         GSKIT_ALLOC_USERBUFFER);
 }
 
-static void send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
-                      u16 btns, u8 lx, u8 ly, u8 rx, u8 ry,
-                      u16 fps_x10, u16 dec_ms, u8 video_mode) {
+static int send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
+                     u16 btns, u8 lx, u8 ly, u8 rx, u8 ry,
+                     u16 fps_x10, u16 dec_ms, u8 video_mode) {
+    if (sock_tx < 0) {
+        return -1;
+    }
     CtrlPacket cpkt;
     memset(&cpkt, 0, sizeof(cpkt));
     cpkt.magic = MAGIC_CTRL;
@@ -407,8 +477,11 @@ static void send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
     cpkt.ps2_fps_x10 = fps_x10;
     cpkt.dec_ms = dec_ms;
     cpkt.video_mode = video_mode;
-    sendto(sock_tx, &cpkt, sizeof(cpkt), 0,
-           (const struct sockaddr *)addr_pc, sizeof(*addr_pc));
+    int s = sendto(sock_tx, &cpkt, sizeof(cpkt), 0,
+                   (const struct sockaddr *)addr_pc, sizeof(*addr_pc));
+    diag_ctrl_tx++;
+    diag_ctrl_last = s;
+    return s;
 }
 
 static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_bars) {
@@ -428,6 +501,32 @@ static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_bars) {
         (float)tex->Width - 0.5f, (float)tex->Height - 0.5f,
         1, GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
+}
+
+static void draw_diag(int sock_rx, int bind_rx, int sock_aud, int bind_aud,
+                      int sock_tx, int pad_state) {
+    link_status = check_eth_link();
+    scr_setXY(2, 6);
+    scr_printf("IRX aud:%d/%d  d9:%d/%d  nm:%d/%d  sm:%d/%d    \n",
+               mod_id_aud, mod_ret_aud, mod_id_dev9, mod_ret_dev9,
+               mod_id_netman, mod_ret_netman, mod_id_smap, mod_ret_smap);
+    scr_printf("AudioInit: %d   Link: %d   PadState: %d        \n",
+               audio_ok, link_status, pad_state);
+    scr_printf("SockRX:%d (bind=%d)  AUD:%d (bind=%d)  TX:%d  \n",
+               sock_rx, bind_rx, sock_aud, bind_aud, sock_tx);
+    scr_printf("\n");
+    scr_printf("CTRL_TX : %-8lu  (ultimo sendto=%d)          \n",
+               (unsigned long)diag_ctrl_tx, diag_ctrl_last);
+    scr_printf("VID_RX  : %-8lu  PS2J_OK: %-8lu             \n",
+               (unsigned long)diag_vid_rx, (unsigned long)diag_vid_ok);
+    scr_printf("VID_LAST: len=%-4d  magic=0x%08lX               \n",
+               diag_last_vid_len, (unsigned long)diag_last_vid_magic);
+    scr_printf("FRAMES  : ok=%-6lu  dec_err=%-6lu              \n",
+               (unsigned long)diag_vid_frames_done, (unsigned long)diag_dec_err);
+    scr_printf("AUD_RX  : %-8lu  PS2A_OK: %-8lu             \n",
+               (unsigned long)diag_aud_rx, (unsigned long)diag_aud_ok);
+    scr_printf("\n");
+    scr_printf("Sair para o LUNA: L3 + R3 + START               \n");
 }
 
 static void exit_to_luna(void) {
@@ -453,62 +552,40 @@ int main(int argc, char *argv[]) {
     int pad_locked = try_lock_dualshock();
 
     int video_mode = ask_video_mode(&pad_locked);
-    int filter_linear = 0; // Padrao: NEAREST (texto nitido)
+    int filter_linear = 0;
     int aspect_bars = 0;
 
-    dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC,
-                D_CTRL_STD_OFF, D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
-    dmaKit_chan_init(DMA_CHANNEL_GIF);
-
-    GSGLOBAL *gsGlobal = gsKit_init_global();
-    GSTEXTURE tex;
-    memset(&tex, 0, sizeof(GSTEXTURE));
-    tex.PSM = GS_PSM_CT32;
-    tex.Filter = GS_FILTER_NEAREST;
-
-    u32 *tex_fallback = (u32 *)memalign(128, TEX_MEM_BYTES);
-    unsigned char *active_pixels = NULL;
-    tex.Mem = tex_fallback;
-
-    setup_screen(gsGlobal, video_mode, &tex);
-
-    // Azul escuro = subindo audio e rede
-    gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x20, 0x60, 0x80, 0x00));
-    gsKit_queue_exec(gsGlobal);
-
-    if (!tex_fallback) {
-        gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x80, 0x00, 0x00, 0x80, 0x00));
-        gsKit_queue_exec(gsGlobal);
-        while (1) {};
-    }
-    memset(tex_fallback, 0, TEX_MEM_BYTES);
+    scr_clear();
+    scr_setXY(2, 2);
+    scr_printf("==============================================\n");
+    scr_printf("  PStream Fase 6.1 - Diagnostico de Rede      \n");
+    scr_printf("==============================================\n");
+    scr_printf("  PS2 %s -> PC %s (Subindo rede...)\n", PS2_IP, PC_IP);
 
     init_audio();
     init_network();
 
     int sock_rx = socket(AF_INET, SOCK_DGRAM, 0);
-#if defined(SOL_SOCKET) && defined(SO_RCVBUF)
-    int rcvbuf = 262144;
-    setsockopt(sock_rx, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-#endif
-    struct sockaddr_in addr_rx;
-    memset(&addr_rx, 0, sizeof(addr_rx));
-    addr_rx.sin_family = AF_INET;
-    addr_rx.sin_port = htons(VIDEO_PORT);
-    addr_rx.sin_addr.s_addr = htonl(INADDR_ANY);
-    bind(sock_rx, (struct sockaddr *)&addr_rx, sizeof(addr_rx));
+    int bind_rx = -1;
+    if (sock_rx >= 0) {
+        struct sockaddr_in addr_rx;
+        memset(&addr_rx, 0, sizeof(addr_rx));
+        addr_rx.sin_family = AF_INET;
+        addr_rx.sin_port = htons(VIDEO_PORT);
+        addr_rx.sin_addr.s_addr = htonl(INADDR_ANY);
+        bind_rx = bind(sock_rx, (struct sockaddr *)&addr_rx, sizeof(addr_rx));
+    }
 
     int sock_aud = socket(AF_INET, SOCK_DGRAM, 0);
-#if defined(SOL_SOCKET) && defined(SO_RCVBUF)
-    int aud_rcvbuf = 16384;
-    setsockopt(sock_aud, SOL_SOCKET, SO_RCVBUF, &aud_rcvbuf, sizeof(aud_rcvbuf));
-#endif
-    struct sockaddr_in addr_aud;
-    memset(&addr_aud, 0, sizeof(addr_aud));
-    addr_aud.sin_family = AF_INET;
-    addr_aud.sin_port = htons(AUDIO_PORT);
-    addr_aud.sin_addr.s_addr = htonl(INADDR_ANY);
-    bind(sock_aud, (struct sockaddr *)&addr_aud, sizeof(addr_aud));
+    int bind_aud = -1;
+    if (sock_aud >= 0) {
+        struct sockaddr_in addr_aud;
+        memset(&addr_aud, 0, sizeof(addr_aud));
+        addr_aud.sin_family = AF_INET;
+        addr_aud.sin_port = htons(AUDIO_PORT);
+        addr_aud.sin_addr.s_addr = htonl(INADDR_ANY);
+        bind_aud = bind(sock_aud, (struct sockaddr *)&addr_aud, sizeof(addr_aud));
+    }
 
     int sock_tx = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in addr_pc;
@@ -517,14 +594,21 @@ int main(int argc, char *argv[]) {
     addr_pc.sin_port = htons(CTRL_PORT);
     addr_pc.sin_addr.s_addr = parse_ipv4(PC_IP);
 
-    // Laranja = aguardando primeiro pacote do PC
-    gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x70, 0x55, 0x00, 0x80, 0x00));
-    gsKit_queue_exec(gsGlobal);
+    // Dispara 1 pacote imediato para anunciar ARP/IP ao PC e ao roteador
+    send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128, 0, 0, (u8)video_mode);
+    draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, padGetState(0, 0));
+
+    GSGLOBAL *gsGlobal = NULL;
+    GSTEXTURE tex;
+    memset(&tex, 0, sizeof(GSTEXTURE));
+    tex.PSM = GS_PSM_CT32;
+    tex.Filter = GS_FILTER_NEAREST;
+
+    u32 *tex_fallback = NULL;
+    unsigned char *active_pixels = NULL;
+    int gs_active = 0;
 
     struct padButtonStatus buttons;
-    int got_first_pkt = 0;
-    int got_first_frame = 0;
-    int showed_decode_err = 0;
     int has_asm = 0;
     u16 asm_frame = 0;
     u8 asm_total = 0;
@@ -539,118 +623,103 @@ int main(int argc, char *argv[]) {
     int prev_toggle_asp = 0;
     int prev_toggle_mute = 0;
     u32 idle_ticks = 0;
+    u32 diag_ticks = 0;
 
     u64 stat_start_us = now_us();
     u64 last_ctrl_us = stat_start_us;
+    u64 last_diag_us = stat_start_us;
     u32 stat_frames = 0;
     u64 stat_dec_us = 0;
     u16 cur_fps_x10 = 0;
     u16 cur_dec_ms = 0;
 
-    int max_fd = (sock_rx > sock_aud) ? sock_rx : sock_aud;
-
     while (1) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(sock_rx, &rfds);
-        FD_SET(sock_aud, &rfds);
-        struct timeval wait_tv = {0, 1000};
+        if (sock_readable(sock_rx, 2000)) {
+            int vguard = 0;
+            while (vguard++ < 64) {
+                int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), RECV_FLAGS, NULL, NULL);
+                if (n <= 0) {
+                    break;
+                }
+                diag_vid_rx++;
+                diag_last_vid_len = n;
+                if (n >= 4) {
+                    memcpy(&diag_last_vid_magic, &vpkt.magic, 4);
+                }
 
-        if (select(max_fd + 1, &rfds, NULL, NULL, &wait_tv) > 0) {
-            if (FD_ISSET(sock_aud, &rfds)) {
-                pump_audio(sock_aud);
-            }
+                if (n >= VIDEO_HDR_SIZE &&
+                    vpkt.magic == MAGIC_VIDEO_JPG &&
+                    vpkt.total_pkts > 0 && vpkt.total_pkts <= MAX_CHUNKS &&
+                    vpkt.pkt_idx < vpkt.total_pkts &&
+                    vpkt.payload_len > 0 && vpkt.payload_len <= CHUNK_SIZE &&
+                    n == (int)(VIDEO_HDR_SIZE + vpkt.payload_len)) {
 
-            if (FD_ISSET(sock_rx, &rfds)) {
-                int vguard = 0;
-                while (vguard++ < 160) {
-                    int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), 0, NULL, NULL);
-                    if (n <= 0) {
-                        break;
-                    }
+                    diag_vid_ok++;
 
-                    if (n >= VIDEO_HDR_SIZE &&
-                        vpkt.magic == MAGIC_VIDEO_JPG &&
-                        vpkt.total_pkts > 0 && vpkt.total_pkts <= MAX_CHUNKS &&
-                        vpkt.pkt_idx < vpkt.total_pkts &&
-                        vpkt.payload_len > 0 && vpkt.payload_len <= CHUNK_SIZE &&
-                        n == (int)(VIDEO_HDR_SIZE + vpkt.payload_len)) {
-
-                        if (!got_first_pkt) {
-                            got_first_pkt = 1;
-                            gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x60, 0x00, 0x60, 0x80, 0x00));
-                            gsKit_queue_exec(gsGlobal);
-                        }
-
-                        int accept = 1;
-                        if (!has_asm) {
+                    int accept = 1;
+                    if (!has_asm) {
+                        asm_frame = vpkt.frame_id;
+                        asm_total = vpkt.total_pkts;
+                        asm_count = 0;
+                        asm_last_len = 0;
+                        memset(got_mask, 0, asm_total);
+                        has_asm = 1;
+                    } else if (vpkt.frame_id != asm_frame) {
+                        short diff = (short)(vpkt.frame_id - asm_frame);
+                        if (diff < 0 && diff > -1000) {
+                            accept = 0;
+                        } else {
                             asm_frame = vpkt.frame_id;
                             asm_total = vpkt.total_pkts;
                             asm_count = 0;
                             asm_last_len = 0;
                             memset(got_mask, 0, asm_total);
-                            has_asm = 1;
-                        } else if (vpkt.frame_id != asm_frame) {
-                            short diff = (short)(vpkt.frame_id - asm_frame);
-                            if (diff < 0 && diff > -1000) {
-                                accept = 0;
-                            } else {
-                                asm_frame = vpkt.frame_id;
-                                asm_total = vpkt.total_pkts;
-                                asm_count = 0;
-                                asm_last_len = 0;
-                                memset(got_mask, 0, asm_total);
-                            }
                         }
+                    }
 
-                        if (accept && vpkt.total_pkts == asm_total && !got_mask[vpkt.pkt_idx]) {
-                            if (vpkt.pkt_idx < asm_total - 1 && vpkt.payload_len != CHUNK_SIZE) {
-                                accept = 0;
-                            }
-                        } else {
+                    if (accept && vpkt.total_pkts == asm_total && !got_mask[vpkt.pkt_idx]) {
+                        if (vpkt.pkt_idx < asm_total - 1 && vpkt.payload_len != CHUNK_SIZE) {
                             accept = 0;
                         }
+                    } else {
+                        accept = 0;
+                    }
 
-                        if (accept) {
-                            u32 off = (u32)vpkt.pkt_idx * CHUNK_SIZE;
-                            memcpy(jpg_asm + off, vpkt.payload, vpkt.payload_len);
-                            got_mask[vpkt.pkt_idx] = 1;
-                            asm_count++;
-                            if (vpkt.pkt_idx == asm_total - 1) {
-                                asm_last_len = vpkt.payload_len;
-                            }
+                    if (accept) {
+                        u32 off = (u32)vpkt.pkt_idx * CHUNK_SIZE;
+                        memcpy(jpg_asm + off, vpkt.payload, vpkt.payload_len);
+                        got_mask[vpkt.pkt_idx] = 1;
+                        asm_count++;
+                        if (vpkt.pkt_idx == asm_total - 1) {
+                            asm_last_len = vpkt.payload_len;
+                        }
 
-                            if (asm_count == asm_total && asm_last_len > 0) {
-                                u32 total_bytes = ((u32)(asm_total - 1) * CHUNK_SIZE) + asm_last_len;
-                                if (total_bytes <= MAX_JPEG_BYTES) {
-                                    // Troca de ponteiro (sem memcpy de dezenas de KB)
-                                    u8 *tmp = jpg_ready;
-                                    jpg_ready = jpg_asm;
-                                    jpg_asm = tmp;
-                                    ready_bytes = total_bytes;
-                                    has_ready = 1;
-                                }
-                                has_asm = 0;
-                                asm_count = 0;
+                        if (asm_count == asm_total && asm_last_len > 0) {
+                            u32 total_bytes = ((u32)(asm_total - 1) * CHUNK_SIZE) + asm_last_len;
+                            if (total_bytes <= MAX_JPEG_BYTES) {
+                                u8 *tmp = jpg_ready;
+                                jpg_ready = jpg_asm;
+                                jpg_asm = tmp;
+                                ready_bytes = total_bytes;
+                                has_ready = 1;
+                                diag_vid_frames_done++;
                             }
+                            has_asm = 0;
+                            asm_count = 0;
                         }
                     }
+                }
 
-                    fd_set peek_v;
-                    FD_ZERO(&peek_v);
-                    FD_SET(sock_rx, &peek_v);
-                    struct timeval zero = {0, 0};
-                    if (select(sock_rx + 1, &peek_v, NULL, NULL, &zero) <= 0) {
-                        break;
-                    }
+                if (!sock_readable(sock_rx, 0)) {
+                    break;
                 }
             }
         } else {
             idle_ticks++;
         }
 
-        // Mantem audio alimentado antes de gastar tempo decodificando o JPEG
-        pump_audio(sock_aud);
+        // So toca no audsrv depois que o primeiro quadro estiver na tela
+        pump_audio(sock_aud, gs_active);
 
         int drew = 0;
         if (has_ready) {
@@ -662,20 +731,36 @@ int main(int argc, char *argv[]) {
             unsigned char *pixels = stbi_load_from_memory(
                 jpg_ready, (int)ready_bytes, &jw, &jh, &comp, 4);
 
-            // Realimenta audio logo apos decode pesado
-            pump_audio(sock_aud);
+            pump_audio(sock_aud, gs_active);
 
             if (pixels && jw > 0 && jw <= MAX_W && jh > 0 && jh <= MAX_H) {
-                unsigned char *prev_pixels = active_pixels;
+                if (!gs_active) {
+                    dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC,
+                                D_CTRL_STD_OFF, D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
+                    dmaKit_chan_init(DMA_CHANNEL_GIF);
+                    gsGlobal = gsKit_init_global();
+                    tex_fallback = (u32 *)memalign(128, TEX_MEM_BYTES);
+                    if (tex_fallback) {
+                        memset(tex_fallback, 0, TEX_MEM_BYTES);
+                    }
+                    setup_screen(gsGlobal, video_mode, &tex);
+                    gs_active = 1;
+                }
 
+                unsigned char *prev_pixels = active_pixels;
                 if (((unsigned long)pixels & 0xFU) == 0) {
                     tex.Mem = (u32 *)pixels;
                     active_pixels = pixels;
-                } else {
+                } else if (tex_fallback) {
                     memcpy(tex_fallback, pixels, (size_t)jw * (size_t)jh * 4U);
                     stbi_image_free(pixels);
                     tex.Mem = tex_fallback;
                     active_pixels = NULL;
+                } else {
+                    stbi_image_free(pixels);
+                    active_pixels = NULL;
+                    diag_dec_err++;
+                    continue;
                 }
 
                 tex.Width = (u32)jw;
@@ -690,22 +775,17 @@ int main(int argc, char *argv[]) {
                     stbi_image_free(prev_pixels);
                 }
 
-                got_first_frame = 1;
-                showed_decode_err = 0;
                 drew = 1;
-
                 u64 t1 = now_us();
                 if (t1 >= t0 && (t1 - t0) < 5000000ULL) {
                     stat_dec_us += (t1 - t0);
                 }
                 stat_frames++;
             } else {
-                if (pixels) stbi_image_free(pixels);
-                if (!got_first_frame && !showed_decode_err) {
-                    showed_decode_err = 1;
-                    gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x70, 0x70, 0x80, 0x00));
-                    gsKit_queue_exec(gsGlobal);
+                if (pixels) {
+                    stbi_image_free(pixels);
                 }
+                diag_dec_err++;
             }
         }
 
@@ -723,12 +803,15 @@ int main(int argc, char *argv[]) {
             pad_locked = try_lock_dualshock();
         }
 
+        int pad_state = padGetState(0, 0);
         int send_now = drew ||
-                       (t_now > last_ctrl_us && (t_now - last_ctrl_us) >= 16000ULL) ||
-                       (idle_ticks > 0 && (idle_ticks % 16 == 0));
+                       (t_now >= last_ctrl_us && (t_now - last_ctrl_us) >= (gs_active ? 16000ULL : 200000ULL)) ||
+                       (idle_ticks >= 16);
+        if (idle_ticks >= 16) {
+            idle_ticks = 0;
+        }
 
-        int state = padGetState(0, 0);
-        if (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1) {
+        if (pad_state == PAD_STATE_STABLE || pad_state == PAD_STATE_FINDCTP1) {
             if (padRead(0, 0, &buttons) != 0) {
                 u16 paddata = 0xFFFF ^ buttons.btns;
 
@@ -736,47 +819,43 @@ int main(int argc, char *argv[]) {
                     break;
                 }
 
-                int tv_now = ((paddata & PAD_SELECT) && (paddata & PAD_L3));
-                if (tv_now && !prev_toggle_vid) {
-                    video_mode = (video_mode == VMODE_480I) ? VMODE_480P : VMODE_480I;
-                    setup_screen(gsGlobal, video_mode, &tex);
-                    if (got_first_frame) {
+                if (gs_active) {
+                    int tv_now = ((paddata & PAD_SELECT) && (paddata & PAD_L3));
+                    if (tv_now && !prev_toggle_vid) {
+                        video_mode = (video_mode == VMODE_480I) ? VMODE_480P : VMODE_480I;
+                        setup_screen(gsGlobal, video_mode, &tex);
                         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
                         draw_texture(gsGlobal, &tex, aspect_bars);
                     }
-                }
-                prev_toggle_vid = tv_now;
+                    prev_toggle_vid = tv_now;
 
-                int tf_now = ((paddata & PAD_SELECT) && (paddata & PAD_R3));
-                if (tf_now && !prev_toggle_flt) {
-                    filter_linear = !filter_linear;
-                    tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
-                    if (got_first_frame) {
+                    int tf_now = ((paddata & PAD_SELECT) && (paddata & PAD_R3));
+                    if (tf_now && !prev_toggle_flt) {
+                        filter_linear = !filter_linear;
+                        tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
                         draw_texture(gsGlobal, &tex, aspect_bars);
                     }
-                }
-                prev_toggle_flt = tf_now;
+                    prev_toggle_flt = tf_now;
 
-                int ta_now = ((paddata & PAD_SELECT) && (paddata & PAD_R1));
-                if (ta_now && !prev_toggle_asp) {
-                    aspect_bars = !aspect_bars;
-                    if (got_first_frame) {
+                    int ta_now = ((paddata & PAD_SELECT) && (paddata & PAD_R1));
+                    if (ta_now && !prev_toggle_asp) {
+                        aspect_bars = !aspect_bars;
                         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
                         draw_texture(gsGlobal, &tex, aspect_bars);
                     }
-                }
-                prev_toggle_asp = ta_now;
+                    prev_toggle_asp = ta_now;
 
-                int tm_now = ((paddata & PAD_SELECT) && (paddata & PAD_L1));
-                if (tm_now && !prev_toggle_mute) {
-                    audio_mute = !audio_mute;
-                    aud_head = 0;
-                    aud_count = 0;
-                    if (audio_ok && audio_mute) {
-                        audsrv_stop_audio();
+                    int tm_now = ((paddata & PAD_SELECT) && (paddata & PAD_L1));
+                    if (tm_now && !prev_toggle_mute) {
+                        audio_mute = !audio_mute;
+                        aud_head = 0;
+                        aud_count = 0;
+                        if (audio_ok && audio_mute) {
+                            audsrv_stop_audio();
+                        }
                     }
+                    prev_toggle_mute = tm_now;
                 }
-                prev_toggle_mute = tm_now;
 
                 if (send_now) {
                     last_ctrl_us = t_now;
@@ -785,21 +864,36 @@ int main(int argc, char *argv[]) {
                               buttons.rjoy_h, buttons.rjoy_v,
                               cur_fps_x10, cur_dec_ms, (u8)video_mode);
                 }
+            } else if (!gs_active && send_now) {
+                last_ctrl_us = t_now;
+                send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
+                          cur_fps_x10, cur_dec_ms, (u8)video_mode);
             }
-        } else if (!got_first_frame && send_now) {
+        } else if (!gs_active && send_now) {
             last_ctrl_us = t_now;
             send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
                       cur_fps_x10, cur_dec_ms, (u8)video_mode);
+        }
+
+        if (!gs_active) {
+            diag_ticks++;
+            if ((t_now >= last_diag_us && (t_now - last_diag_us) >= 250000ULL) || diag_ticks >= 120) {
+                last_diag_us = t_now;
+                diag_ticks = 0;
+                draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, pad_state);
+            }
         }
     }
 
     if (active_pixels) {
         stbi_image_free(active_pixels);
     }
-    free(tex_fallback);
-    lwip_close(sock_rx);
-    lwip_close(sock_aud);
-    lwip_close(sock_tx);
+    if (tex_fallback) {
+        free(tex_fallback);
+    }
+    if (sock_rx >= 0) lwip_close(sock_rx);
+    if (sock_aud >= 0) lwip_close(sock_aud);
+    if (sock_tx >= 0) lwip_close(sock_tx);
     exit_to_luna();
     return 0;
 }
