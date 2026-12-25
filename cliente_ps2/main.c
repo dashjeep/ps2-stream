@@ -18,6 +18,10 @@
 #include <gsKit.h>
 #include <dmaKit.h>
 
+// Aloca pixels ja alinhados em 16 bytes para upload DMA direto (sem memcpy extra)
+#define STBI_MALLOC(sz)       memalign(16, (sz))
+#define STBI_REALLOC(p,sz)    realloc((p), (sz))
+#define STBI_FREE(p)          free((p))
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
 #define STBI_NO_STDIO
@@ -33,14 +37,14 @@ extern unsigned int size_smap_irx;
 extern unsigned char audsrv_irx[];
 extern unsigned int size_audsrv_irx;
 
-// Fase 5: Resolucao DVD (ate 640x480) + Audio PCM + Retorno para APP_LUNA/LUNA.ELF
+// Fase 6: Nitidez 4:2:0 + Zero-Copy + Audio 24kHz sem fragmentacao/atraso
 #define MAX_W             640
 #define MAX_H             480
 #define TEX_ALLOC_H       512
 #define TEX_MEM_BYTES     (MAX_W * TEX_ALLOC_H * 4)
 
-#define CHUNK_SIZE        1024
-#define MAX_CHUNKS        360
+#define CHUNK_SIZE        1400
+#define MAX_CHUNKS        250 // cabe em u8 (0..255) -> ate 350 KB por JPEG
 #define MAX_JPEG_BYTES    (MAX_CHUNKS * CHUNK_SIZE)
 
 #define PS2_IP            "192.168.1.180"
@@ -56,10 +60,12 @@ extern unsigned int size_audsrv_irx;
 #define MAGIC_CTRL        0x50533243 // "PS2C"
 #define MAGIC_AUDIO_PCM   0x50533241 // "PS2A"
 #define VIDEO_HDR_SIZE    12
-#define AUDIO_HDR_SIZE    4
+#define AUDIO_HDR_SIZE    8
 
-#define AUDIO_FREQ        22050
-#define AUDIO_BUF_MAX     4096
+#define AUDIO_FREQ        24000
+#define AUDIO_BUF_MAX     1400
+#define MAX_AUD_SLOTS     6     // guarda no maximo ~80 ms (6 x 13.3 ms)
+#define MAX_AUD_QUEUED    7680  // teto de ~80 ms dentro do IOP (96 bytes/ms)
 
 #define VMODE_480I        0
 #define VMODE_480P        1
@@ -88,13 +94,31 @@ typedef struct __attribute__((packed)) {
     u8  reserved;
 } CtrlPacket;
 
+typedef struct {
+    u8  data[AUDIO_BUF_MAX];
+    u16 len;
+    u16 seq;
+} AudSlot;
+
 static char padBuf[256] __attribute__((aligned(64)));
 static VideoPacket vpkt __attribute__((aligned(16)));
 static u8 apkt[AUDIO_HDR_SIZE + AUDIO_BUF_MAX] __attribute__((aligned(16)));
-static u8 jpg_asm[MAX_JPEG_BYTES] __attribute__((aligned(16)));
-static u8 jpg_ready[MAX_JPEG_BYTES] __attribute__((aligned(16)));
+
+// Double buffer por troca de ponteiro (sem memcpy do JPEG inteiro)
+static u8 jpg_buf0[MAX_JPEG_BYTES] __attribute__((aligned(16)));
+static u8 jpg_buf1[MAX_JPEG_BYTES] __attribute__((aligned(16)));
+static u8 *jpg_asm = jpg_buf0;
+static u8 *jpg_ready = jpg_buf1;
 static u8 got_mask[MAX_CHUNKS];
+
+// Anel curto de audio para impedir atraso acumulado
+static AudSlot aud_ring[MAX_AUD_SLOTS] __attribute__((aligned(16)));
+static int aud_head = 0;
+static int aud_count = 0;
+static int aud_has_seq = 0;
+static u16 aud_last_rx_seq = 0;
 static int audio_ok = 0;
+static int audio_mute = 0;
 
 static u64 now_us(void) {
     struct timeval tv;
@@ -176,6 +200,79 @@ static void init_network(void) {
     ps2ipInit(&ip, &nm, &gw);
 }
 
+static void pump_audio(int sock_aud) {
+    int guard = 0;
+    while (guard++ < 32) {
+        fd_set peek_a;
+        FD_ZERO(&peek_a);
+        FD_SET(sock_aud, &peek_a);
+        struct timeval zero = {0, 0};
+        if (select(sock_aud + 1, &peek_a, NULL, NULL, &zero) <= 0) {
+            break;
+        }
+
+        int na = recvfrom(sock_aud, apkt, sizeof(apkt), 0, NULL, NULL);
+        if (na <= 0) {
+            break;
+        }
+        if (!audio_ok || audio_mute || na < AUDIO_HDR_SIZE) {
+            continue;
+        }
+
+        u32 magic = *(u32 *)apkt;
+        u16 seq = *(u16 *)(apkt + 4);
+        u16 plen = *(u16 *)(apkt + 6);
+
+        if (magic != MAGIC_AUDIO_PCM ||
+            plen == 0 || plen > AUDIO_BUF_MAX ||
+            (plen & 3U) != 0 ||
+            na != (int)(AUDIO_HDR_SIZE + plen)) {
+            continue;
+        }
+
+        if (aud_has_seq) {
+            short sdiff = (short)(seq - aud_last_rx_seq);
+            if (sdiff <= 0 && sdiff > -1000) {
+                continue;
+            }
+        }
+        aud_last_rx_seq = seq;
+        aud_has_seq = 1;
+
+        if (aud_count == MAX_AUD_SLOTS) {
+            // Descarta o mais antigo para o atraso nunca crescer
+            aud_head = (aud_head + 1) % MAX_AUD_SLOTS;
+            aud_count--;
+        }
+        int tail = (aud_head + aud_count) % MAX_AUD_SLOTS;
+        memcpy(aud_ring[tail].data, apkt + AUDIO_HDR_SIZE, plen);
+        aud_ring[tail].len = plen;
+        aud_ring[tail].seq = seq;
+        aud_count++;
+    }
+
+    if (!audio_ok || audio_mute) {
+        aud_head = 0;
+        aud_count = 0;
+        return;
+    }
+
+    while (aud_count > 0) {
+        int len = (int)aud_ring[aud_head].len;
+        int queued = audsrv_queued();
+        int avail = audsrv_available();
+        if (queued < 0 || avail < 0) {
+            break;
+        }
+        if (queued > MAX_AUD_QUEUED || avail < len) {
+            break;
+        }
+        audsrv_play_audio((const char *)aud_ring[aud_head].data, len);
+        aud_head = (aud_head + 1) % MAX_AUD_SLOTS;
+        aud_count--;
+    }
+}
+
 static int try_lock_dualshock(void) {
     int state = padGetState(0, 0);
     if (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1) {
@@ -193,7 +290,7 @@ static int ask_video_mode(int *pad_locked) {
     scr_clear();
     scr_setXY(2, 2);
     scr_printf("==============================================\n");
-    scr_printf("     PStream PS2 - Fase 5 (DVD + Audio)       \n");
+    scr_printf("  PStream PS2 - Fase 6 (Zero-Copy + Audio)    \n");
     scr_printf("==============================================\n\n");
     scr_printf("  IP do PS2: %s   ->   PC: %s\n\n", PS2_IP, PC_IP);
     scr_printf("  Ativar Progressive Scan?\n\n");
@@ -206,6 +303,7 @@ static int ask_video_mode(int *pad_locked) {
     scr_printf("    SELECT + L3     : Alternar 480p / 480i\n");
     scr_printf("    SELECT + R3     : Filtro Nitido / Suave\n");
     scr_printf("    SELECT + R1     : Tela Cheia / Barras 4:3\n");
+    scr_printf("    SELECT + L1     : Mudo / Som\n");
     scr_printf("    L3 + R3 + START : Voltar para o LUNA\n\n");
     scr_printf("  Aguardando controle na Porta 1...\n");
 
@@ -220,7 +318,7 @@ static int ask_video_mode(int *pad_locked) {
         int state = padGetState(0, 0);
         if (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1) {
             if (!status_printed) {
-                scr_setXY(2, 20);
+                scr_setXY(2, 21);
                 scr_printf("  Controle pronto! Pressione X ou O...      \n");
                 status_printed = 1;
             }
@@ -342,7 +440,6 @@ static void exit_to_luna(void) {
     padPortClose(0, 0);
     SifExitRpc();
 
-    // Tenta abrir o LUNA no Memory Card (maiusculo e minusculo)
     LoadExecPS2("mc0:/APP_LUNA/LUNA.ELF", 0, NULL);
     LoadExecPS2("mc0:/app_luna/luna.elf", 0, NULL);
     LoadExecPS2("mc0:/BOOT/BOOT.ELF", 0, NULL);
@@ -356,7 +453,7 @@ int main(int argc, char *argv[]) {
     int pad_locked = try_lock_dualshock();
 
     int video_mode = ask_video_mode(&pad_locked);
-    int filter_linear = 0; // Padrao: NEAREST (texto bem mais nitido)
+    int filter_linear = 0; // Padrao: NEAREST (texto nitido)
     int aspect_bars = 0;
 
     dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC,
@@ -368,7 +465,10 @@ int main(int argc, char *argv[]) {
     memset(&tex, 0, sizeof(GSTEXTURE));
     tex.PSM = GS_PSM_CT32;
     tex.Filter = GS_FILTER_NEAREST;
-    tex.Mem = (u32 *)memalign(128, TEX_MEM_BYTES);
+
+    u32 *tex_fallback = (u32 *)memalign(128, TEX_MEM_BYTES);
+    unsigned char *active_pixels = NULL;
+    tex.Mem = tex_fallback;
 
     setup_screen(gsGlobal, video_mode, &tex);
 
@@ -376,12 +476,12 @@ int main(int argc, char *argv[]) {
     gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x20, 0x60, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
 
-    if (!tex.Mem) {
+    if (!tex_fallback) {
         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x80, 0x00, 0x00, 0x80, 0x00));
         gsKit_queue_exec(gsGlobal);
         while (1) {};
     }
-    memset(tex.Mem, 0, TEX_MEM_BYTES);
+    memset(tex_fallback, 0, TEX_MEM_BYTES);
 
     init_audio();
     init_network();
@@ -399,6 +499,10 @@ int main(int argc, char *argv[]) {
     bind(sock_rx, (struct sockaddr *)&addr_rx, sizeof(addr_rx));
 
     int sock_aud = socket(AF_INET, SOCK_DGRAM, 0);
+#if defined(SOL_SOCKET) && defined(SO_RCVBUF)
+    int aud_rcvbuf = 16384;
+    setsockopt(sock_aud, SOL_SOCKET, SO_RCVBUF, &aud_rcvbuf, sizeof(aud_rcvbuf));
+#endif
     struct sockaddr_in addr_aud;
     memset(&addr_aud, 0, sizeof(addr_aud));
     addr_aud.sin_family = AF_INET;
@@ -433,6 +537,7 @@ int main(int argc, char *argv[]) {
     int prev_toggle_vid = 0;
     int prev_toggle_flt = 0;
     int prev_toggle_asp = 0;
+    int prev_toggle_mute = 0;
     u32 idle_ticks = 0;
 
     u64 stat_start_us = now_us();
@@ -449,33 +554,21 @@ int main(int argc, char *argv[]) {
         FD_ZERO(&rfds);
         FD_SET(sock_rx, &rfds);
         FD_SET(sock_aud, &rfds);
-        struct timeval wait_tv = {0, 2000};
+        struct timeval wait_tv = {0, 1000};
 
         if (select(max_fd + 1, &rfds, NULL, NULL, &wait_tv) > 0) {
-            // 1. Drena audio primeiro para nao picotar o som
             if (FD_ISSET(sock_aud, &rfds)) {
-                while (1) {
-                    int na = recvfrom(sock_aud, apkt, sizeof(apkt), 0, NULL, NULL);
-                    if (audio_ok && na > AUDIO_HDR_SIZE) {
-                        u32 magic = *(u32 *)apkt;
-                        if (magic == MAGIC_AUDIO_PCM) {
-                            audsrv_play_audio((const char *)(apkt + AUDIO_HDR_SIZE), na - AUDIO_HDR_SIZE);
-                        }
-                    }
-                    fd_set peek_a;
-                    FD_ZERO(&peek_a);
-                    FD_SET(sock_aud, &peek_a);
-                    struct timeval zero = {0, 0};
-                    if (select(sock_aud + 1, &peek_a, NULL, NULL, &zero) <= 0) {
-                        break;
-                    }
-                }
+                pump_audio(sock_aud);
             }
 
-            // 2. Drena pacotes de video
             if (FD_ISSET(sock_rx, &rfds)) {
-                while (1) {
+                int vguard = 0;
+                while (vguard++ < 160) {
                     int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), 0, NULL, NULL);
+                    if (n <= 0) {
+                        break;
+                    }
+
                     if (n >= VIDEO_HDR_SIZE &&
                         vpkt.magic == MAGIC_VIDEO_JPG &&
                         vpkt.total_pkts > 0 && vpkt.total_pkts <= MAX_CHUNKS &&
@@ -530,7 +623,10 @@ int main(int argc, char *argv[]) {
                             if (asm_count == asm_total && asm_last_len > 0) {
                                 u32 total_bytes = ((u32)(asm_total - 1) * CHUNK_SIZE) + asm_last_len;
                                 if (total_bytes <= MAX_JPEG_BYTES) {
-                                    memcpy(jpg_ready, jpg_asm, total_bytes);
+                                    // Troca de ponteiro (sem memcpy de dezenas de KB)
+                                    u8 *tmp = jpg_ready;
+                                    jpg_ready = jpg_asm;
+                                    jpg_asm = tmp;
                                     ready_bytes = total_bytes;
                                     has_ready = 1;
                                 }
@@ -553,6 +649,9 @@ int main(int argc, char *argv[]) {
             idle_ticks++;
         }
 
+        // Mantem audio alimentado antes de gastar tempo decodificando o JPEG
+        pump_audio(sock_aud);
+
         int drew = 0;
         if (has_ready) {
             has_ready = 0;
@@ -563,9 +662,21 @@ int main(int argc, char *argv[]) {
             unsigned char *pixels = stbi_load_from_memory(
                 jpg_ready, (int)ready_bytes, &jw, &jh, &comp, 4);
 
+            // Realimenta audio logo apos decode pesado
+            pump_audio(sock_aud);
+
             if (pixels && jw > 0 && jw <= MAX_W && jh > 0 && jh <= MAX_H) {
-                memcpy(tex.Mem, pixels, (size_t)jw * (size_t)jh * 4U);
-                stbi_image_free(pixels);
+                unsigned char *prev_pixels = active_pixels;
+
+                if (((unsigned long)pixels & 0xFU) == 0) {
+                    tex.Mem = (u32 *)pixels;
+                    active_pixels = pixels;
+                } else {
+                    memcpy(tex_fallback, pixels, (size_t)jw * (size_t)jh * 4U);
+                    stbi_image_free(pixels);
+                    tex.Mem = tex_fallback;
+                    active_pixels = NULL;
+                }
 
                 tex.Width = (u32)jw;
                 tex.Height = (u32)jh;
@@ -574,6 +685,11 @@ int main(int argc, char *argv[]) {
                 tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
 
                 draw_texture(gsGlobal, &tex, aspect_bars);
+
+                if (prev_pixels) {
+                    stbi_image_free(prev_pixels);
+                }
+
                 got_first_frame = 1;
                 showed_decode_err = 0;
                 drew = 1;
@@ -616,7 +732,6 @@ int main(int argc, char *argv[]) {
             if (padRead(0, 0, &buttons) != 0) {
                 u16 paddata = 0xFFFF ^ buttons.btns;
 
-                // Sair e voltar para o LUNA no Memory Card
                 if ((paddata & PAD_L3) && (paddata & PAD_R3) && (paddata & PAD_START)) {
                     break;
                 }
@@ -652,6 +767,17 @@ int main(int argc, char *argv[]) {
                 }
                 prev_toggle_asp = ta_now;
 
+                int tm_now = ((paddata & PAD_SELECT) && (paddata & PAD_L1));
+                if (tm_now && !prev_toggle_mute) {
+                    audio_mute = !audio_mute;
+                    aud_head = 0;
+                    aud_count = 0;
+                    if (audio_ok && audio_mute) {
+                        audsrv_stop_audio();
+                    }
+                }
+                prev_toggle_mute = tm_now;
+
                 if (send_now) {
                     last_ctrl_us = t_now;
                     send_ctrl(sock_tx, &addr_pc, paddata,
@@ -667,7 +793,10 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    free(tex.Mem);
+    if (active_pixels) {
+        stbi_image_free(active_pixels);
+    }
+    free(tex_fallback);
     lwip_close(sock_rx);
     lwip_close(sock_aud);
     lwip_close(sock_tx);
