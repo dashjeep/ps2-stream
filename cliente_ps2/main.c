@@ -18,15 +18,6 @@
 #include <gsKit.h>
 #include <dmaKit.h>
 
-#define STBI_MALLOC(sz)       memalign(16, (sz))
-#define STBI_REALLOC(p,sz)    realloc((p), (sz))
-#define STBI_FREE(p)          free((p))
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_JPEG
-#define STBI_NO_STDIO
-#define STBI_NO_FAILURE_STRINGS
-#include "stb_image.h"
-
 extern unsigned char ps2dev9_irx[];
 extern unsigned int size_ps2dev9_irx;
 extern unsigned char netman_irx[];
@@ -36,11 +27,9 @@ extern unsigned int size_smap_irx;
 extern unsigned char audsrv_irx[];
 extern unsigned int size_audsrv_irx;
 
-// PCPS2STREAM BY DASHJEEP - Fase 6.7 (Quality Low Screen + Previa no menu)
+// PCPS2STREAM BY DASHJEEP - Fase 7.1 (L3+R3+START volta ao menu + PC 1080p/720p)
 #define MAX_W             640
 #define MAX_H             480
-#define TEX_ALLOC_H       512
-#define TEX_MEM_BYTES     (MAX_W * TEX_ALLOC_H * 4)
 
 #define CHUNK_SIZE        1400
 #define MAX_CHUNKS        250
@@ -70,12 +59,11 @@ extern unsigned int size_audsrv_irx;
 #define VMODE_480P        1
 #define VMODE_576P        2
 
-#define ASP_STRETCH       0 // Tela cheia esticada (sem barras)
-#define ASP_BARS          1 // 16:9 com barras horizontais (sem esticar)
-#define ASP_CROP43        2 // Corte lateral 4:3 (tela cheia sem esticar)
+#define ASP_STRETCH       0
+#define ASP_BARS          1
+#define ASP_CROP43        2
 
 #define NUM_PROFILES      8
-#define NUM_FRAMES        4
 #define NUM_TV_SIZES      5
 
 #ifdef MSG_DONTWAIT
@@ -104,7 +92,7 @@ typedef struct __attribute__((packed)) {
     u16 ps2_fps_x10;
     u16 dec_ms;
     u8  video_mode;
-    u8  reserved; // bit7=1 | bit5=audio | bits3-4=enquadramento (0..3) | bits0-2=perfil (0..7)
+    u8  reserved; // bit7=1 | bit6=pc720p | bit5=audio | bits3-4=enq (0..3) | bits0-2=perfil (0..7)
 } CtrlPacket;
 
 typedef struct {
@@ -113,27 +101,526 @@ typedef struct {
     u16 seq;
 } AudSlot;
 
+// =========================================================================
+// Decodificador JPEG inteiro ultra-rapido -> PS2 GS_PSM_CT16 (ABGR1555)
+// =========================================================================
+typedef struct {
+    u8  huffbits[2][2][16];
+    u16 huffcode[2][2][256];
+    u8  huffdata[2][2][256];
+    u16 huffcnt[2][2];
+    u8  fast_sym[2][2][256];
+    u8  fast_len[2][2][256];
+    u8  qttbl[4][64];
+    u16 width;
+    u16 height;
+    u8  ncomp;
+    u8  msx;
+    u8  msy;
+    u8  qtid[3];
+    u8  dcid[3];
+    u8  acid[3];
+    u16 rst_interval;
+    const u8 *scan_ptr;
+    const u8 *scan_end;
+    u32 bitbuf;
+    int bitcnt;
+} FastJpeg;
+
+static const u8 ZIG[64] = {
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63
+};
+
+static FastJpeg g_jpg;
+static s32 g_idct_work[64] __attribute__((aligned(64)));
+static u8  g_mcu_y[4][64]  __attribute__((aligned(64)));
+static u8  g_mcu_cb[64]    __attribute__((aligned(64)));
+static u8  g_mcu_cr[64]    __attribute__((aligned(64)));
+
+static inline u8 clamp_u8(s32 v) {
+    if ((u32)v <= 255U) return (u8)v;
+    return (v < 0) ? 0 : 255;
+}
+
+static void build_huff_table(FastJpeg *jd, int num, int cls) {
+    u16 code = 0;
+    int idx = 0;
+    memset(jd->fast_len[num][cls], 0, 256);
+
+    for (int len = 1; len <= 16; len++) {
+        int cnt = jd->huffbits[num][cls][len - 1];
+        for (int i = 0; i < cnt; i++) {
+            if (idx >= 256) break;
+            jd->huffcode[num][cls][idx] = code;
+            u8 sym = jd->huffdata[num][cls][idx];
+            if (len <= 8) {
+                int shift = 8 - len;
+                u32 base = (u32)code << shift;
+                u32 span = 1U << shift;
+                for (u32 k = 0; k < span; k++) {
+                    if (base + k < 256U) {
+                        jd->fast_sym[num][cls][base + k] = sym;
+                        jd->fast_len[num][cls][base + k] = (u8)len;
+                    }
+                }
+            }
+            code++;
+            idx++;
+        }
+        code <<= 1;
+    }
+    jd->huffcnt[num][cls] = (u16)idx;
+}
+
+static int fjpg_prepare(FastJpeg *jd, const u8 *data, u32 size) {
+    if (!data || size < 16 || data[0] != 0xFF || data[1] != 0xD8) {
+        return 0;
+    }
+    memset(jd, 0, sizeof(FastJpeg));
+    const u8 *p = data + 2;
+    const u8 *end = data + size;
+    int got_sof = 0;
+
+    while (p + 2 <= end) {
+        while (p < end && *p == 0xFF) p++;
+        if (p >= end) return 0;
+        u8 marker = *p++;
+
+        if (marker == 0xD9 || marker == 0x00) return 0;
+        if (marker >= 0xD0 && marker <= 0xD7) continue;
+
+        if (p + 2 > end) return 0;
+        u16 seg_len = ((u16)p[0] << 8) | p[1];
+        if (seg_len < 2 || p + seg_len > end) return 0;
+        const u8 *seg = p + 2;
+        u32 body = (u32)seg_len - 2U;
+        p += seg_len;
+
+        if (marker == 0xDB) {
+            u32 off = 0;
+            while (off < body) {
+                u8 info = seg[off++];
+                u8 prec = info >> 4;
+                u8 tq = info & 0x0F;
+                if (prec != 0 || tq >= 4 || off + 64U > body) return 0;
+                for (int i = 0; i < 64; i++) {
+                    jd->qttbl[tq][ZIG[i]] = seg[off + (u32)i];
+                }
+                off += 64U;
+            }
+        } else if (marker == 0xC4) {
+            u32 off = 0;
+            while (off < body) {
+                if (off + 17U > body) return 0;
+                u8 info = seg[off++];
+                int cls = (info >> 4) & 0x0F;
+                int num = info & 0x0F;
+                if (cls > 1 || num > 1) return 0;
+                int nsym = 0;
+                for (int i = 0; i < 16; i++) {
+                    u8 c = seg[off++];
+                    jd->huffbits[num][cls][i] = c;
+                    nsym += c;
+                }
+                if (nsym > 256 || off + (u32)nsym > body) return 0;
+                memcpy(jd->huffdata[num][cls], seg + off, (size_t)nsym);
+                off += (u32)nsym;
+                build_huff_table(jd, num, cls);
+            }
+        } else if (marker == 0xDD) {
+            if (body != 2) return 0;
+            jd->rst_interval = ((u16)seg[0] << 8) | seg[1];
+        } else if (marker == 0xC0) {
+            if (body < 8 || seg[0] != 8) return 0;
+            jd->height = ((u16)seg[1] << 8) | seg[2];
+            jd->width  = ((u16)seg[3] << 8) | seg[4];
+            jd->ncomp  = seg[5];
+            if (jd->width == 0 || jd->width > MAX_W || jd->height == 0 || jd->height > MAX_H) {
+                return 0;
+            }
+            if ((jd->ncomp != 3 && jd->ncomp != 1) || body < (u32)(6 + jd->ncomp * 3)) {
+                return 0;
+            }
+            for (int i = 0; i < jd->ncomp; i++) {
+                u8 hv = seg[7 + i * 3];
+                u8 tq = seg[8 + i * 3];
+                if (tq >= 4) return 0;
+                jd->qtid[i] = tq;
+                if (i == 0) {
+                    jd->msx = hv >> 4;
+                    jd->msy = hv & 0x0F;
+                    if (!((jd->msx == 1 && jd->msy == 1) ||
+                          (jd->msx == 2 && jd->msy == 1) ||
+                          (jd->msx == 2 && jd->msy == 2))) {
+                        return 0;
+                    }
+                } else if (hv != 0x11) {
+                    return 0;
+                }
+            }
+            got_sof = 1;
+        } else if (marker == 0xDA) {
+            if (!got_sof || body < (u32)(4 + jd->ncomp * 2)) return 0;
+            u8 ns = seg[0];
+            if (ns != jd->ncomp) return 0;
+            for (int i = 0; i < ns; i++) {
+                u8 td_ta = seg[2 + i * 2];
+                u8 dc = td_ta >> 4;
+                u8 ac = td_ta & 0x0F;
+                if (dc > 1 || ac > 1) return 0;
+                jd->dcid[i] = dc;
+                jd->acid[i] = ac;
+            }
+            jd->scan_ptr = p;
+            jd->scan_end = end;
+            jd->bitbuf = 0;
+            jd->bitcnt = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline void fjpg_fill_bits(FastJpeg *jd, int need) {
+    while (jd->bitcnt < need) {
+        u8 b = 0;
+        if (jd->scan_ptr < jd->scan_end) {
+            b = *jd->scan_ptr++;
+            if (b == 0xFF) {
+                if (jd->scan_ptr < jd->scan_end) {
+                    u8 b2 = *jd->scan_ptr++;
+                    if (b2 == 0x00) {
+                        b = 0xFF;
+                    } else if (b2 >= 0xD0 && b2 <= 0xD7) {
+                        continue;
+                    } else {
+                        jd->scan_ptr = jd->scan_end;
+                        b = 0;
+                    }
+                } else {
+                    b = 0;
+                }
+            }
+        }
+        jd->bitbuf = (jd->bitbuf << 8) | (u32)b;
+        jd->bitcnt += 8;
+    }
+}
+
+static inline u32 fjpg_get_bits(FastJpeg *jd, int n) {
+    if (n <= 0) return 0;
+    if (jd->bitcnt < n) {
+        fjpg_fill_bits(jd, n);
+    }
+    jd->bitcnt -= n;
+    return (jd->bitbuf >> jd->bitcnt) & ((1U << n) - 1U);
+}
+
+static inline int fjpg_huff_decode(FastJpeg *jd, int num, int cls) {
+    if (jd->bitcnt < 16) {
+        fjpg_fill_bits(jd, 16);
+    }
+    u8 top8 = (u8)((jd->bitbuf >> (jd->bitcnt - 8)) & 0xFFU);
+    u8 flen = jd->fast_len[num][cls][top8];
+    if (flen > 0) {
+        jd->bitcnt -= flen;
+        return (int)jd->fast_sym[num][cls][top8];
+    }
+
+    u16 code = 0;
+    int idx = 0;
+    for (int len = 1; len <= 16; len++) {
+        jd->bitcnt--;
+        code = (u16)((code << 1) | ((jd->bitbuf >> jd->bitcnt) & 1U));
+        int cnt = jd->huffbits[num][cls][len - 1];
+        for (int i = 0; i < cnt; i++) {
+            if (jd->huffcode[num][cls][idx] == code) {
+                return (int)jd->huffdata[num][cls][idx];
+            }
+            idx++;
+        }
+    }
+    return -1;
+}
+
+static void fjpg_block_idct(s32 *src, u8 *dst) {
+    const s32 W1 = 2841, W2 = 2676, W3 = 2408, W5 = 1609, W6 = 1108, W7 = 565;
+    s32 *s = src;
+
+    for (int i = 0; i < 8; i++, s += 8) {
+        if ((s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7]) == 0) {
+            s32 v = s[0] << 3;
+            s[0] = s[1] = s[2] = s[3] = s[4] = s[5] = s[6] = s[7] = v;
+            continue;
+        }
+        s32 x0 = (s[0] << 11) + 128;
+        s32 x1 = s[4] << 11;
+        s32 x2 = s[6];
+        s32 x3 = s[2];
+        s32 x4 = s[1];
+        s32 x5 = s[7];
+        s32 x6 = s[5];
+        s32 x7 = s[3];
+
+        s32 x8 = W7 * (x4 + x5);
+        x4 = x8 + (W1 - W7) * x4;
+        x5 = x8 - (W1 + W7) * x5;
+        x8 = W3 * (x6 + x7);
+        x6 = x8 - (W3 - W5) * x6;
+        x7 = x8 - (W3 + W5) * x7;
+
+        x8 = x0 + x1;
+        x0 -= x1;
+        x1 = W6 * (x3 + x2);
+        x2 = x1 - (W2 + W6) * x2;
+        x3 = x1 + (W2 - W6) * x3;
+        x1 = x4 + x6;
+        x4 -= x6;
+        x6 = x5 + x7;
+        x5 -= x7;
+
+        x7 = x8 + x3;
+        x8 -= x3;
+        x3 = x0 + x2;
+        x0 -= x2;
+        x2 = (181 * (x4 + x5) + 128) >> 8;
+        x4 = (181 * (x4 - x5) + 128) >> 8;
+
+        s[0] = (x7 + x1) >> 8;
+        s[1] = (x3 + x2) >> 8;
+        s[2] = (x0 + x4) >> 8;
+        s[3] = (x8 + x6) >> 8;
+        s[4] = (x8 - x6) >> 8;
+        s[5] = (x0 - x4) >> 8;
+        s[6] = (x3 - x2) >> 8;
+        s[7] = (x7 - x1) >> 8;
+    }
+
+    s = src;
+    for (int i = 0; i < 8; i++, s++) {
+        s32 x0 = (s[0] << 8) + 8192;
+        s32 x1 = s[32] << 8;
+        s32 x2 = s[48];
+        s32 x3 = s[16];
+        s32 x4 = s[8];
+        s32 x5 = s[56];
+        s32 x6 = s[40];
+        s32 x7 = s[24];
+
+        s32 x8 = W7 * (x4 + x5) + 4;
+        x4 = (x8 + (W1 - W7) * x4) >> 3;
+        x5 = (x8 - (W1 + W7) * x5) >> 3;
+        x8 = W3 * (x6 + x7) + 4;
+        x6 = (x8 - (W3 - W5) * x6) >> 3;
+        x7 = (x8 - (W3 + W5) * x7) >> 3;
+
+        x8 = x0 + x1;
+        x0 -= x1;
+        x1 = W6 * (x3 + x2) + 4;
+        x2 = (x1 - (W2 + W6) * x2) >> 3;
+        x3 = (x1 + (W2 - W6) * x3) >> 3;
+        x1 = x4 + x6;
+        x4 -= x6;
+        x6 = x5 + x7;
+        x5 -= x7;
+
+        x7 = x8 + x3;
+        x8 -= x3;
+        x3 = x0 + x2;
+        x0 -= x2;
+        x2 = (181 * (x4 + x5) + 128) >> 8;
+        x4 = (181 * (x4 - x5) + 128) >> 8;
+
+        dst[0  + i] = clamp_u8(((x7 + x1) >> 14) + 128);
+        dst[8  + i] = clamp_u8(((x3 + x2) >> 14) + 128);
+        dst[16 + i] = clamp_u8(((x0 + x4) >> 14) + 128);
+        dst[24 + i] = clamp_u8(((x8 + x6) >> 14) + 128);
+        dst[32 + i] = clamp_u8(((x8 - x6) >> 14) + 128);
+        dst[40 + i] = clamp_u8(((x0 - x4) >> 14) + 128);
+        dst[48 + i] = clamp_u8(((x3 - x2) >> 14) + 128);
+        dst[56 + i] = clamp_u8(((x7 - x1) >> 14) + 128);
+    }
+}
+
+static int fjpg_decode_block(FastJpeg *jd, int comp, s32 *dcv, u8 *out8x8) {
+    memset(g_idct_work, 0, sizeof(g_idct_work));
+    const u8 *qt = jd->qttbl[jd->qtid[comp]];
+    int dc_id = jd->dcid[comp];
+    int ac_id = jd->acid[comp];
+
+    int s = fjpg_huff_decode(jd, dc_id, 0);
+    if (s < 0 || s > 15) return 0;
+    s32 diff = 0;
+    if (s > 0) {
+        u32 bits = fjpg_get_bits(jd, s);
+        diff = (bits < (1U << (s - 1))) ? ((s32)bits - (s32)((1U << s) - 1U)) : (s32)bits;
+    }
+    *dcv += diff;
+    g_idct_work[0] = (*dcv) * (s32)qt[0];
+
+    int k = 1;
+    while (k < 64) {
+        int rs = fjpg_huff_decode(jd, ac_id, 1);
+        if (rs < 0) return 0;
+        if (rs == 0) break;
+        int run = rs >> 4;
+        int sz  = rs & 0x0F;
+        if (sz == 0) {
+            if (run == 15) {
+                k += 16;
+                continue;
+            }
+            break;
+        }
+        k += run;
+        if (k >= 64) return 0;
+        u32 bits = fjpg_get_bits(jd, sz);
+        s32 val = (bits < (1U << (sz - 1))) ? ((s32)bits - (s32)((1U << sz) - 1U)) : (s32)bits;
+        u8 z = ZIG[k];
+        g_idct_work[z] = val * (s32)qt[z];
+        k++;
+    }
+
+    fjpg_block_idct(g_idct_work, out8x8);
+    return 1;
+}
+
+static inline u16 ycbcr_to_ps2_ct16(s32 y, s32 cb, s32 cr) {
+    cb -= 128;
+    cr -= 128;
+    s32 r = y + ((91881 * cr + 32768) >> 16);
+    s32 g = y - ((22554 * cb + 46802 * cr + 32768) >> 16);
+    s32 b = y + ((116130 * cb + 32768) >> 16);
+    u32 ur = clamp_u8(r);
+    u32 ug = clamp_u8(g);
+    u32 ub = clamp_u8(b);
+    return (u16)(0x8000U | ((ub & 0xF8U) << 7) | ((ug & 0xF8U) << 2) | (ur >> 3));
+}
+
+static int decode_jpeg_to_ct16(const u8 *jpg_data, u32 jpg_size, u16 *out_ct16, int *out_w, int *out_h) {
+    if (!fjpg_prepare(&g_jpg, jpg_data, jpg_size)) {
+        return 0;
+    }
+
+    int w = (int)g_jpg.width;
+    int h = (int)g_jpg.height;
+    int mcu_w = (int)g_jpg.msx * 8;
+    int mcu_h = (int)g_jpg.msy * 8;
+    int n_mx = (w + mcu_w - 1) / mcu_w;
+    int n_my = (h + mcu_h - 1) / mcu_h;
+    int y_blocks = (int)g_jpg.msx * (int)g_jpg.msy;
+
+    s32 dcv[3] = {0, 0, 0};
+    u32 mcu_cnt = 0;
+
+    for (int my = 0; my < n_my; my++) {
+        for (int mx = 0; mx < n_mx; mx++) {
+            if (g_jpg.rst_interval > 0 && mcu_cnt > 0 && (mcu_cnt % g_jpg.rst_interval) == 0) {
+                dcv[0] = dcv[1] = dcv[2] = 0;
+                g_jpg.bitcnt &= ~7;
+            }
+
+            for (int yb = 0; yb < y_blocks; yb++) {
+                if (!fjpg_decode_block(&g_jpg, 0, &dcv[0], g_mcu_y[yb])) {
+                    return 0;
+                }
+            }
+            if (g_jpg.ncomp == 3) {
+                if (!fjpg_decode_block(&g_jpg, 1, &dcv[1], g_mcu_cb)) return 0;
+                if (!fjpg_decode_block(&g_jpg, 2, &dcv[2], g_mcu_cr)) return 0;
+            }
+
+            int x_base = mx * mcu_w;
+            int y_base = my * mcu_h;
+            int max_px = (x_base + mcu_w <= w) ? mcu_w : (w - x_base);
+            int max_py = (y_base + mcu_h <= h) ? mcu_h : (h - y_base);
+
+            if (g_jpg.ncomp == 1) {
+                for (int py = 0; py < max_py; py++) {
+                    u16 *dst = out_ct16 + (y_base + py) * w + x_base;
+                    const u8 *ysrc = g_mcu_y[0] + py * 8;
+                    for (int px = 0; px < max_px; px++) {
+                        u32 yv = ysrc[px];
+                        dst[px] = (u16)(0x8000U | ((yv & 0xF8U) << 7) | ((yv & 0xF8U) << 2) | (yv >> 3));
+                    }
+                }
+            } else if (g_jpg.msx == 2 && g_jpg.msy == 2) {
+                for (int py = 0; py < max_py; py++) {
+                    u16 *dst = out_ct16 + (y_base + py) * w + x_base;
+                    int yb_row = (py >> 3) * 2;
+                    int yl_off = (py & 7) * 8;
+                    int c_off  = (py >> 1) * 8;
+                    for (int px = 0; px < max_px; px++) {
+                        s32 yv = g_mcu_y[yb_row + (px >> 3)][yl_off + (px & 7)];
+                        s32 cb = g_mcu_cb[c_off + (px >> 1)];
+                        s32 cr = g_mcu_cr[c_off + (px >> 1)];
+                        dst[px] = ycbcr_to_ps2_ct16(yv, cb, cr);
+                    }
+                }
+            } else if (g_jpg.msx == 2 && g_jpg.msy == 1) {
+                for (int py = 0; py < max_py; py++) {
+                    u16 *dst = out_ct16 + (y_base + py) * w + x_base;
+                    int yl_off = py * 8;
+                    for (int px = 0; px < max_px; px++) {
+                        s32 yv = g_mcu_y[px >> 3][yl_off + (px & 7)];
+                        s32 cb = g_mcu_cb[yl_off + (px >> 1)];
+                        s32 cr = g_mcu_cr[yl_off + (px >> 1)];
+                        dst[px] = ycbcr_to_ps2_ct16(yv, cb, cr);
+                    }
+                }
+            } else {
+                for (int py = 0; py < max_py; py++) {
+                    u16 *dst = out_ct16 + (y_base + py) * w + x_base;
+                    int off = py * 8;
+                    for (int px = 0; px < max_px; px++) {
+                        dst[px] = ycbcr_to_ps2_ct16(g_mcu_y[0][off + px], g_mcu_cb[off + px], g_mcu_cr[off + px]);
+                    }
+                }
+            }
+
+            mcu_cnt++;
+        }
+    }
+
+    *out_w = w;
+    *out_h = h;
+    return 1;
+}
+// =========================================================================
+
 static const char *PROFILE_LABELS[NUM_PROFILES] = {
-    "DVD     512x288 (Equil. visual)",
-    "NITIDO  512x288 4:2:2 (Cores)  ",
-    "LEITURA 640x360 (Max nitidez)  ",
-    "LOW-SCR 368x208 Q85 (Qual+FPS) ",
-    "HD-LITE 448x256 (Nitido+Leve)  ",
-    "MEDIO   384x216 (Mais FPS)     ",
-    "ARCADE  320x240 (4:3 cheio)    ",
-    "FPS30   320x180 (Max FPS)      "
+    "LEITURA 640x360 Q58 (Max texto)  ",
+    "NITIDO  512x288 Q56 (Equilibrio) ",
+    "HD-LITE 448x256 Q55 (Rapido+Limpo)",
+    "DVD     512x288 Q50 (Mais FPS)   ",
+    "MEDIO   384x216 Q58 (Leve)       ",
+    "LOW-SCR 368x208 Q60 (Compacto)   ",
+    "ARCADE  320x240 Q58 (4:3 cheio)  ",
+    "FPS30   320x180 Q56 (Max FPS)    "
 };
 
 static const int PROFILE_EST_FPS[NUM_PROFILES] = {
-    17, 15, 12, 28, 22, 25, 28, 30
+    25, 29, 30, 30, 30, 30, 30, 30
+};
+
+static const char *PC_RES_LABELS[2] = {
+    "1280x720 (Escala 2:1 -> Nitido)",
+    "1080p Nativa (Sem alterar)     "
 };
 
 static const char *TV_SIZE_LABELS[NUM_TV_SIZES] = {
-    "100% Tela Cheia (Preenche 4K)  ",
+    "100% Tela Cheia (Recomendado)  ",
     "85%  Grande (Margem leve)      ",
-    "75%  Media (Equilibrio)        ",
-    "65%  Low Screen (Nitido+FPS)   ",
-    "55%  Compacta (Max nitidez)    "
+    "75%  Media (Janela central)    ",
+    "65%  Low Screen (Compacta)     ",
+    "55%  Mini (Bem pequena)        "
 };
 
 static const float TV_SIZE_SCALES[NUM_TV_SIZES] = {
@@ -146,13 +633,6 @@ static const int TV_BOX_COLS[NUM_TV_SIZES] = {
 
 static const int TV_BOX_ROWS[NUM_TV_SIZES] = {
     6, 5, 5, 4, 4
-};
-
-static const char *FRAME_LABELS[NUM_FRAMES] = {
-    "Tela Inteira (Jogo completo)   ",
-    "Zoom 1.25x Centro (Foco sutil) ",
-    "Zoom 1.5x Centro (HUD maior)   ",
-    "Centro 4:3 (Preenche TV)       "
 };
 
 static const char *ASPECT_LABELS[3] = {
@@ -181,6 +661,9 @@ static u8 *jpg_asm = jpg_buf0;
 static u8 *jpg_ready = jpg_buf1;
 static u8 got_mask[MAX_CHUNKS];
 
+// Buffer estatico 16-bit CT16 (640x480x2 = 600KB) -> zero malloc/free
+static u16 tex_ct16_buf[MAX_W * MAX_H] __attribute__((aligned(128)));
+
 static AudSlot aud_ring[MAX_AUD_SLOTS] __attribute__((aligned(16)));
 static int aud_head = 0;
 static int aud_count = 0;
@@ -206,8 +689,9 @@ static u32 diag_last_vid_magic = 0;
 static u32 diag_aud_rx = 0;
 static u32 diag_aud_ok = 0;
 
-static u8 pack_pc_cfg(int profile_idx, int frame_mode, int audio_enabled) {
+static u8 pack_pc_cfg(int profile_idx, int frame_mode, int audio_enabled, int pc_720p) {
     return (u8)(0x80U |
+                (pc_720p ? 0x40U : 0x00U) |
                 (audio_enabled ? 0x20U : 0x00U) |
                 (((u8)frame_mode & 0x03U) << 3) |
                 ((u8)profile_idx & 0x07U));
@@ -258,6 +742,19 @@ static int sock_readable(int fd, int timeout_us) {
     tv.tv_sec = timeout_us / 1000000;
     tv.tv_usec = timeout_us % 1000000;
     return (select(fd + 1, &rfds, NULL, NULL, &tv) > 0) ? 1 : 0;
+}
+
+static void drain_udp(int fd, void *buf, size_t buf_len) {
+    if (fd < 0) {
+        return;
+    }
+    int guard = 0;
+    while (guard++ < 128 && sock_readable(fd, 0)) {
+        int n = recvfrom(fd, buf, buf_len, RECV_FLAGS, NULL, NULL);
+        if (n <= 0) {
+            break;
+        }
+    }
 }
 
 static int check_eth_link(void) {
@@ -422,7 +919,8 @@ static int try_lock_dualshock(void) {
     return 0;
 }
 
-static void render_tv_preview_box(int tv_size_idx, int profile_idx, int audio_enabled) {
+static void render_tv_preview_box(int tv_size_idx, int profile_idx,
+                                  int pc_720p, int audio_enabled) {
     int bw = TV_BOX_COLS[tv_size_idx];
     int bh = TV_BOX_ROWS[tv_size_idx];
     int left_col = 40 - (bw / 2);
@@ -451,7 +949,7 @@ static void render_tv_preview_box(int tv_size_idx, int profile_idx, int audio_en
                     const char *tag = (tv_size_idx == 0) ? "100% CHEIA" :
                                       (tv_size_idx == 1) ? "85% GRANDE" :
                                       (tv_size_idx == 2) ? "75% MEDIA"  :
-                                      (tv_size_idx == 3) ? "65% LOW-SCR" : "55% COMPACTA";
+                                      (tv_size_idx == 3) ? "65% LOW-SCR" : "55% MINI";
                     int tlen = (int)strlen(tag);
                     int tc = c0 + ((bw - tlen) / 2);
                     if (tc > c0 && tc + tlen < c1) {
@@ -466,17 +964,13 @@ static void render_tv_preview_box(int tv_size_idx, int profile_idx, int audio_en
     }
 
     int est_fps = PROFILE_EST_FPS[profile_idx] - (audio_enabled ? 2 : 0);
-    if (est_fps < 10) est_fps = 10;
+    if (est_fps < 12) est_fps = 12;
 
-    const char *look_desc = "Nitido estilo PSP/PS2 (sem borrao)";
-    if (tv_size_idx == 0 && (profile_idx == 3 || profile_idx >= 5)) {
-        look_desc = "Esticado em 4K (pode parecer borrado)";
-    } else if (tv_size_idx == 0 && profile_idx <= 2) {
-        look_desc = "Tela cheia nitida (FPS mais baixo)";
-    } else if (tv_size_idx <= 2 && profile_idx <= 4) {
-        look_desc = "Equilibrio otimo: quadro grande e limpo";
-    } else if (tv_size_idx >= 3) {
-        look_desc = "Janela compacta: maxima nitidez + FPS";
+    const char *look_desc = "Textos nitidos + JPEG 16-bit rapido!";
+    if (!pc_720p) {
+        look_desc = "1080p nativa (letras menores que em 720p)";
+    } else if (profile_idx <= 1) {
+        look_desc = "PC 720p->HD: titulos e menus legiveis!";
     }
 
     scr_setXY(2, 22);
@@ -485,7 +979,7 @@ static void render_tv_preview_box(int tv_size_idx, int profile_idx, int audio_en
 
 static void render_menu_items(int cursor, int vm_idx, int aspect_mode,
                               int tv_size_idx, int filter_linear,
-                              int profile_idx, int frame_mode,
+                              int profile_idx, int pc_720p,
                               int audio_enabled) {
     const char *vm_label = "480p (Progressivo)             ";
     if (vm_idx == 1) {
@@ -500,31 +994,32 @@ static void render_menu_items(int cursor, int vm_idx, int aspect_mode,
     scr_printf("%s Tam. TV : < %s >\n", (cursor == 2) ? ">>" : "  ", TV_SIZE_LABELS[tv_size_idx]);
     scr_printf("%s Filtro  : < %s >\n", (cursor == 3) ? ">>" : "  ", FILTER_LABELS[filter_linear]);
     scr_printf("%s Perfil  : < %s >\n", (cursor == 4) ? ">>" : "  ", PROFILE_LABELS[profile_idx]);
-    scr_printf("%s Enquadr.: < %s >\n", (cursor == 5) ? ">>" : "  ", FRAME_LABELS[frame_mode]);
+    scr_printf("%s Res. PC : < %s >\n", (cursor == 5) ? ">>" : "  ", PC_RES_LABELS[pc_720p ? 0 : 1]);
     scr_printf("%s Audio   : < %s >\n", (cursor == 6) ? ">>" : "  ", AUDIO_LABELS[audio_enabled]);
 
-    render_tv_preview_box(tv_size_idx, profile_idx, audio_enabled);
+    render_tv_preview_box(tv_size_idx, profile_idx, pc_720p, audio_enabled);
 }
 
-static void ask_startup_menu(int *pad_locked, int *out_vmode,
-                             int *out_aspect, int *out_tv_size,
-                             int *out_filter, int *out_profile,
-                             int *out_frame, int *out_audio) {
+static void ask_startup_menu(int *pad_locked, int *vmode,
+                             int *aspect, int *tv_size,
+                             int *filter, int *profile,
+                             int *pc720p, int *audio) {
     struct padButtonStatus buttons;
-    int cursor = 2;        // Ja comeca apontando para Tam. TV para facilitar o ajuste
-    int vm_idx = 0;        // 0=480p, 1=480i, 2=576p
-    int aspect_mode = ASP_STRETCH;
-    int tv_size_idx = 3;   // Padrao: 65% Low Screen (Nitido + FPS)
-    int filter_linear = 0; // Padrao: Nearest (letras mais vivas)
-    int profile_idx = 3;   // Padrao: LOW-SCR 368x208 Q85 (Qual+FPS)
-    int frame_mode = 0;    // Padrao: Tela Inteira (Jogo completo)
-    int audio_enabled = 0; // Padrao: DESATIVADO (+1 a 3 FPS)
 
 #ifdef GS_MODE_DTV_576P
     const int num_vmodes = 3;
 #else
     const int num_vmodes = 2;
 #endif
+
+    int cursor = 4;
+    int vm_idx = (*vmode == VMODE_480I) ? 1 : ((*vmode == VMODE_576P && num_vmodes == 3) ? 2 : 0);
+    int aspect_mode = (*aspect >= 0 && *aspect <= 2) ? *aspect : ASP_STRETCH;
+    int tv_size_idx = (*tv_size >= 0 && *tv_size < NUM_TV_SIZES) ? *tv_size : 0;
+    int filter_linear = (*filter != 0) ? 1 : 0;
+    int profile_idx = (*profile >= 0 && *profile < NUM_PROFILES) ? *profile : 1;
+    int pc_720p = (*pc720p != 0) ? 1 : 0;
+    int audio_enabled = (*audio != 0) ? 1 : 0;
 
     init_scr();
     scr_clear();
@@ -536,13 +1031,14 @@ static void ask_startup_menu(int *pad_locked, int *out_vmode,
     scr_printf("  Cima/Baixo: opcao | Esq/Dir: mudar (Tam. TV = previa)\n");
 
     render_menu_items(cursor, vm_idx, aspect_mode, tv_size_idx,
-                      filter_linear, profile_idx, frame_mode, audio_enabled);
+                      filter_linear, profile_idx, pc_720p, audio_enabled);
 
-    scr_setXY(2, 24);
-    scr_printf("  No jogo: SELECT+L3(480p/i) R3(Filtro) R1(Tela) L1(Som)\n");
-    scr_printf("  Aguardando controle na Porta 1... (Sair: L3+R3+START) \n");
+    scr_setXY(2, 23);
+    scr_printf("  Voltar p/ este menu no jogo: L3 + R3 + START          \n");
+    scr_printf("  Atalhos: SELECT+L3(480p/i) R3(Filtro) R1(Tela) L1(Som)\n");
+    scr_printf("  Aguardando controle na Porta 1...                     \n");
 
-    sleep_ms(250);
+    sleep_ms(200);
 
     int status_printed = 0;
     int released = 0;
@@ -563,7 +1059,8 @@ static void ask_startup_menu(int *pad_locked, int *out_vmode,
 
             if (padRead(0, 0, &buttons) != 0) {
                 u16 paddata = 0xFFFF ^ buttons.btns;
-                u16 nav_mask = PAD_CROSS | PAD_START | PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT;
+                u16 nav_mask = PAD_CROSS | PAD_START | PAD_UP | PAD_DOWN |
+                               PAD_LEFT | PAD_RIGHT | PAD_L3 | PAD_R3;
 
                 if (!released) {
                     if ((paddata & nav_mask) == 0) {
@@ -587,7 +1084,7 @@ static void ask_startup_menu(int *pad_locked, int *out_vmode,
                         else if (cursor == 2) tv_size_idx = (tv_size_idx + NUM_TV_SIZES - 1) % NUM_TV_SIZES;
                         else if (cursor == 3) filter_linear = !filter_linear;
                         else if (cursor == 4) profile_idx = (profile_idx + NUM_PROFILES - 1) % NUM_PROFILES;
-                        else if (cursor == 5) frame_mode = (frame_mode + NUM_FRAMES - 1) % NUM_FRAMES;
+                        else if (cursor == 5) pc_720p = !pc_720p;
                         else if (cursor == 6) audio_enabled = !audio_enabled;
                         changed = 1;
                     } else if (pressed & PAD_RIGHT) {
@@ -596,24 +1093,24 @@ static void ask_startup_menu(int *pad_locked, int *out_vmode,
                         else if (cursor == 2) tv_size_idx = (tv_size_idx + 1) % NUM_TV_SIZES;
                         else if (cursor == 3) filter_linear = !filter_linear;
                         else if (cursor == 4) profile_idx = (profile_idx + 1) % NUM_PROFILES;
-                        else if (cursor == 5) frame_mode = (frame_mode + 1) % NUM_FRAMES;
+                        else if (cursor == 5) pc_720p = !pc_720p;
                         else if (cursor == 6) audio_enabled = !audio_enabled;
                         changed = 1;
                     } else if (pressed & (PAD_CROSS | PAD_START)) {
                         sleep_ms(120);
-                        *out_vmode = (vm_idx == 0) ? VMODE_480P : (vm_idx == 1 ? VMODE_480I : VMODE_576P);
-                        *out_aspect = aspect_mode;
-                        *out_tv_size = tv_size_idx;
-                        *out_filter = filter_linear;
-                        *out_profile = profile_idx;
-                        *out_frame = frame_mode;
-                        *out_audio = audio_enabled;
+                        *vmode = (vm_idx == 0) ? VMODE_480P : (vm_idx == 1 ? VMODE_480I : VMODE_576P);
+                        *aspect = aspect_mode;
+                        *tv_size = tv_size_idx;
+                        *filter = filter_linear;
+                        *profile = profile_idx;
+                        *pc720p = pc_720p;
+                        *audio = audio_enabled;
                         return;
                     }
 
                     if (changed) {
                         render_menu_items(cursor, vm_idx, aspect_mode, tv_size_idx,
-                                          filter_linear, profile_idx, frame_mode, audio_enabled);
+                                          filter_linear, profile_idx, pc_720p, audio_enabled);
                     }
                 }
             }
@@ -657,8 +1154,9 @@ static void setup_screen(GSGLOBAL *gsGlobal, int video_mode, GSTEXTURE *tex) {
     gsKit_init_screen(gsGlobal);
     gsKit_mode_switch(gsGlobal, GS_ONESHOT);
 
+    tex->PSM = GS_PSM_CT16;
     tex->Vram = gsKit_vram_alloc(gsGlobal,
-        gsKit_texture_size(MAX_W, MAX_H, GS_PSM_CT32),
+        gsKit_texture_size(MAX_W, MAX_H, GS_PSM_CT16),
         GSKIT_ALLOC_USERBUFFER);
 }
 
@@ -729,7 +1227,7 @@ static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_mode, fl
 
 static void draw_diag(int sock_rx, int bind_rx, int sock_aud, int bind_aud,
                       int sock_tx, int pad_state, int profile_idx,
-                      int frame_mode, int tv_size_idx, int audio_enabled) {
+                      int pc_720p, int tv_size_idx, int audio_enabled) {
     link_status = check_eth_link();
     scr_setXY(2, 6);
     scr_printf("IRX aud:%d/%d  d9:%d/%d  nm:%d/%d  sm:%d/%d    \n",
@@ -739,8 +1237,8 @@ static void draw_diag(int sock_rx, int bind_rx, int sock_aud, int bind_aud,
                audio_enabled ? "ON " : "OFF", audio_ok, link_status, pad_state);
     scr_printf("SockRX:%d (bind=%d)  AUD:%d (bind=%d)  TX:%d  \n",
                sock_rx, bind_rx, sock_aud, bind_aud, sock_tx);
-    scr_printf("Cfg -> Perfil:%d  Enq:%d  TamTV:%d               \n",
-               profile_idx, frame_mode, tv_size_idx);
+    scr_printf("Cfg -> Perfil:%d  PC:%s  TamTV:%d           \n",
+               profile_idx, pc_720p ? "720p " : "1080p", tv_size_idx);
     scr_printf("\n");
     scr_printf("CTRL_TX : %-8lu  (ultimo sendto=%d)          \n",
                (unsigned long)diag_ctrl_tx, diag_ctrl_last);
@@ -753,22 +1251,7 @@ static void draw_diag(int sock_rx, int bind_rx, int sock_aud, int bind_aud,
     scr_printf("AUD_RX  : %-8lu  PS2A_OK: %-8lu             \n",
                (unsigned long)diag_aud_rx, (unsigned long)diag_aud_ok);
     scr_printf("\n");
-    scr_printf("Sair para o LUNA: L3 + R3 + START               \n");
-}
-
-static void exit_to_luna(void) {
-    if (audio_ok) {
-        audsrv_stop_audio();
-        audsrv_quit();
-    }
-    ps2ipDeinit();
-    NetManDeinit();
-    padPortClose(0, 0);
-    SifExitRpc();
-
-    LoadExecPS2("mc0:/APP_LUNA/LUNA.ELF", 0, NULL);
-    LoadExecPS2("mc0:/app_luna/luna.elf", 0, NULL);
-    LoadExecPS2("mc0:/BOOT/BOOT.ELF", 0, NULL);
+    scr_printf("Voltar ao menu: L3 + R3 + START                 \n");
 }
 
 int main(int argc, char *argv[]) {
@@ -780,338 +1263,353 @@ int main(int argc, char *argv[]) {
 
     int video_mode = VMODE_480P;
     int aspect_mode = ASP_STRETCH;
-    int tv_size_idx = 3;
+    int tv_size_idx = 0;
     int filter_linear = 0;
-    int profile_idx = 3;
-    int frame_mode = 0;
+    int profile_idx = 1;
+    int pc_720p = 1;
     int audio_enabled = 0;
 
-    ask_startup_menu(&pad_locked, &video_mode, &aspect_mode, &tv_size_idx,
-                     &filter_linear, &profile_idx, &frame_mode, &audio_enabled);
-    audio_mute = !audio_enabled;
-    float tv_scale = TV_SIZE_SCALES[tv_size_idx];
-    u8 cfg_byte = pack_pc_cfg(profile_idx, frame_mode, audio_enabled);
-
-    scr_clear();
-    scr_setXY(2, 1);
-    scr_printf("==================================================\n");
-    scr_printf("             PCPS2STREAM BY DASHJEEP              \n");
-    scr_printf("==================================================\n");
-    scr_printf("  PS2 %s -> PC %s (Subindo rede...)\n", PS2_IP, PC_IP);
-
-    if (audio_enabled) {
-        init_audio();
-    }
-    init_network();
-
-    int sock_rx = socket(AF_INET, SOCK_DGRAM, 0);
-    int bind_rx = -1;
-    if (sock_rx >= 0) {
-        struct sockaddr_in addr_rx;
-        memset(&addr_rx, 0, sizeof(addr_rx));
-        addr_rx.sin_family = AF_INET;
-        addr_rx.sin_port = htons(VIDEO_PORT);
-        addr_rx.sin_addr.s_addr = htonl(INADDR_ANY);
-        bind_rx = bind(sock_rx, (struct sockaddr *)&addr_rx, sizeof(addr_rx));
-    }
-
-    int sock_aud = socket(AF_INET, SOCK_DGRAM, 0);
-    int bind_aud = -1;
-    if (sock_aud >= 0) {
-        struct sockaddr_in addr_aud;
-        memset(&addr_aud, 0, sizeof(addr_aud));
-        addr_aud.sin_family = AF_INET;
-        addr_aud.sin_port = htons(AUDIO_PORT);
-        addr_aud.sin_addr.s_addr = htonl(INADDR_ANY);
-        bind_aud = bind(sock_aud, (struct sockaddr *)&addr_aud, sizeof(addr_aud));
-    }
-
-    int sock_tx = socket(AF_INET, SOCK_DGRAM, 0);
+    int net_ready = 0;
+    int sock_rx = -1, bind_rx = -1;
+    int sock_aud = -1, bind_aud = -1;
+    int sock_tx = -1;
     struct sockaddr_in addr_pc;
     memset(&addr_pc, 0, sizeof(addr_pc));
-    addr_pc.sin_family = AF_INET;
-    addr_pc.sin_port = htons(CTRL_PORT);
-    addr_pc.sin_addr.s_addr = parse_ipv4(PC_IP);
-
-    send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128, 0, 0, (u8)video_mode, cfg_byte);
-    draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, padGetState(0, 0),
-              profile_idx, frame_mode, tv_size_idx, audio_enabled);
 
     GSGLOBAL *gsGlobal = NULL;
     GSTEXTURE tex;
     memset(&tex, 0, sizeof(GSTEXTURE));
-    tex.PSM = GS_PSM_CT32;
-    tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
-
-    u32 *tex_fallback = NULL;
-    unsigned char *active_pixels = NULL;
-    int gs_active = 0;
+    tex.PSM = GS_PSM_CT16;
+    tex.Mem = (u32 *)tex_ct16_buf;
 
     struct padButtonStatus buttons;
-    int has_asm = 0;
-    u16 asm_frame = 0;
-    u8 asm_total = 0;
-    u8 asm_count = 0;
-    u16 asm_last_len = 0;
-
-    int has_ready = 0;
-    u32 ready_bytes = 0;
-
-    int prev_toggle_vid = 0;
-    int prev_toggle_flt = 0;
-    int prev_toggle_asp = 0;
-    int prev_toggle_mute = 0;
-    u32 idle_ticks = 0;
-    u32 diag_ticks = 0;
-
-    u64 stat_start_us = now_us();
-    u64 last_ctrl_us = stat_start_us;
-    u64 last_diag_us = stat_start_us;
-    u32 stat_frames = 0;
-    u64 stat_dec_us = 0;
-    u16 cur_fps_x10 = 0;
-    u16 cur_dec_ms = 0;
 
     while (1) {
-        if (sock_readable(sock_rx, 2000)) {
-            int vguard = 0;
-            while (vguard++ < 64) {
-                int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), RECV_FLAGS, NULL, NULL);
-                if (n <= 0) {
-                    break;
-                }
-                diag_vid_rx++;
-                diag_last_vid_len = n;
-                if (n >= 4) {
-                    memcpy(&diag_last_vid_magic, &vpkt.magic, 4);
-                }
+        ask_startup_menu(&pad_locked, &video_mode, &aspect_mode, &tv_size_idx,
+                         &filter_linear, &profile_idx, &pc_720p, &audio_enabled);
 
-                if (n >= VIDEO_HDR_SIZE &&
-                    vpkt.magic == MAGIC_VIDEO_JPG &&
-                    vpkt.total_pkts > 0 && vpkt.total_pkts <= MAX_CHUNKS &&
-                    vpkt.pkt_idx < vpkt.total_pkts &&
-                    vpkt.payload_len > 0 && vpkt.payload_len <= CHUNK_SIZE &&
-                    n == (int)(VIDEO_HDR_SIZE + vpkt.payload_len)) {
+        audio_mute = !audio_enabled;
+        float tv_scale = TV_SIZE_SCALES[tv_size_idx];
+        u8 cfg_byte = pack_pc_cfg(profile_idx, 0, audio_enabled, pc_720p);
 
-                    diag_vid_ok++;
+        scr_clear();
+        scr_setXY(2, 1);
+        scr_printf("==================================================\n");
+        scr_printf("             PCPS2STREAM BY DASHJEEP              \n");
+        scr_printf("==================================================\n");
+        scr_printf("  PS2 %s -> PC %s (%s)\n", PS2_IP, PC_IP,
+                   net_ready ? "Aplicando ajustes..." : "Subindo rede...");
 
-                    int accept = 1;
-                    if (!has_asm) {
-                        asm_frame = vpkt.frame_id;
-                        asm_total = vpkt.total_pkts;
-                        asm_count = 0;
-                        asm_last_len = 0;
-                        memset(got_mask, 0, asm_total);
-                        has_asm = 1;
-                    } else if (vpkt.frame_id != asm_frame) {
-                        short diff = (short)(vpkt.frame_id - asm_frame);
-                        if (diff < 0 && diff > -1000) {
-                            accept = 0;
-                        } else {
+        if (audio_enabled) {
+            if (!audio_ok) {
+                init_audio();
+            }
+        } else if (audio_ok) {
+            audsrv_stop_audio();
+        }
+
+        if (!net_ready) {
+            init_network();
+
+            sock_rx = socket(AF_INET, SOCK_DGRAM, 0);
+            if (sock_rx >= 0) {
+                struct sockaddr_in addr_rx;
+                memset(&addr_rx, 0, sizeof(addr_rx));
+                addr_rx.sin_family = AF_INET;
+                addr_rx.sin_port = htons(VIDEO_PORT);
+                addr_rx.sin_addr.s_addr = htonl(INADDR_ANY);
+                bind_rx = bind(sock_rx, (struct sockaddr *)&addr_rx, sizeof(addr_rx));
+            }
+
+            sock_aud = socket(AF_INET, SOCK_DGRAM, 0);
+            if (sock_aud >= 0) {
+                struct sockaddr_in addr_aud;
+                memset(&addr_aud, 0, sizeof(addr_aud));
+                addr_aud.sin_family = AF_INET;
+                addr_aud.sin_port = htons(AUDIO_PORT);
+                addr_aud.sin_addr.s_addr = htonl(INADDR_ANY);
+                bind_aud = bind(sock_aud, (struct sockaddr *)&addr_aud, sizeof(addr_aud));
+            }
+
+            sock_tx = socket(AF_INET, SOCK_DGRAM, 0);
+            addr_pc.sin_family = AF_INET;
+            addr_pc.sin_port = htons(CTRL_PORT);
+            addr_pc.sin_addr.s_addr = parse_ipv4(PC_IP);
+
+            net_ready = 1;
+        } else {
+            drain_udp(sock_rx, &vpkt, sizeof(vpkt));
+            drain_udp(sock_aud, apkt, sizeof(apkt));
+        }
+
+        aud_head = 0;
+        aud_count = 0;
+        aud_has_seq = 0;
+        diag_vid_rx = 0;
+        diag_vid_ok = 0;
+        diag_vid_frames_done = 0;
+        diag_dec_err = 0;
+        diag_last_vid_len = 0;
+        diag_last_vid_magic = 0;
+        diag_aud_rx = 0;
+        diag_aud_ok = 0;
+
+        tex.PSM = GS_PSM_CT16;
+        tex.Mem = (u32 *)tex_ct16_buf;
+        tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
+
+        send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128, 0, 0, (u8)video_mode, cfg_byte);
+        draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, padGetState(0, 0),
+                  profile_idx, pc_720p, tv_size_idx, audio_enabled);
+
+        int gs_active = 0;
+        int has_asm = 0;
+        u16 asm_frame = 0;
+        u8 asm_total = 0;
+        u8 asm_count = 0;
+        u16 asm_last_len = 0;
+
+        int has_ready = 0;
+        u32 ready_bytes = 0;
+
+        int prev_toggle_vid = 0;
+        int prev_toggle_flt = 0;
+        int prev_toggle_asp = 0;
+        int prev_toggle_mute = 0;
+        u32 idle_ticks = 0;
+        u32 diag_ticks = 0;
+
+        u64 stat_start_us = now_us();
+        u64 last_ctrl_us = stat_start_us;
+        u64 last_diag_us = stat_start_us;
+        u32 stat_frames = 0;
+        u64 stat_dec_us = 0;
+        u16 cur_fps_x10 = 0;
+        u16 cur_dec_ms = 0;
+
+        while (1) {
+            if (sock_readable(sock_rx, 2000)) {
+                int vguard = 0;
+                while (vguard++ < 64) {
+                    int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), RECV_FLAGS, NULL, NULL);
+                    if (n <= 0) {
+                        break;
+                    }
+                    diag_vid_rx++;
+                    diag_last_vid_len = n;
+                    if (n >= 4) {
+                        memcpy(&diag_last_vid_magic, &vpkt.magic, 4);
+                    }
+
+                    if (n >= VIDEO_HDR_SIZE &&
+                        vpkt.magic == MAGIC_VIDEO_JPG &&
+                        vpkt.total_pkts > 0 && vpkt.total_pkts <= MAX_CHUNKS &&
+                        vpkt.pkt_idx < vpkt.total_pkts &&
+                        vpkt.payload_len > 0 && vpkt.payload_len <= CHUNK_SIZE &&
+                        n == (int)(VIDEO_HDR_SIZE + vpkt.payload_len)) {
+
+                        diag_vid_ok++;
+
+                        int accept = 1;
+                        if (!has_asm) {
                             asm_frame = vpkt.frame_id;
                             asm_total = vpkt.total_pkts;
                             asm_count = 0;
                             asm_last_len = 0;
                             memset(got_mask, 0, asm_total);
+                            has_asm = 1;
+                        } else if (vpkt.frame_id != asm_frame) {
+                            short diff = (short)(vpkt.frame_id - asm_frame);
+                            if (diff < 0 && diff > -1000) {
+                                accept = 0;
+                            } else {
+                                asm_frame = vpkt.frame_id;
+                                asm_total = vpkt.total_pkts;
+                                asm_count = 0;
+                                asm_last_len = 0;
+                                memset(got_mask, 0, asm_total);
+                            }
                         }
-                    }
 
-                    if (accept && vpkt.total_pkts == asm_total && !got_mask[vpkt.pkt_idx]) {
-                        if (vpkt.pkt_idx < asm_total - 1 && vpkt.payload_len != CHUNK_SIZE) {
+                        if (accept && vpkt.total_pkts == asm_total && !got_mask[vpkt.pkt_idx]) {
+                            if (vpkt.pkt_idx < asm_total - 1 && vpkt.payload_len != CHUNK_SIZE) {
+                                accept = 0;
+                            }
+                        } else {
                             accept = 0;
                         }
-                    } else {
-                        accept = 0;
-                    }
 
-                    if (accept) {
-                        u32 off = (u32)vpkt.pkt_idx * CHUNK_SIZE;
-                        memcpy(jpg_asm + off, vpkt.payload, vpkt.payload_len);
-                        got_mask[vpkt.pkt_idx] = 1;
-                        asm_count++;
-                        if (vpkt.pkt_idx == asm_total - 1) {
-                            asm_last_len = vpkt.payload_len;
-                        }
-
-                        if (asm_count == asm_total && asm_last_len > 0) {
-                            u32 total_bytes = ((u32)(asm_total - 1) * CHUNK_SIZE) + asm_last_len;
-                            if (total_bytes <= MAX_JPEG_BYTES) {
-                                u8 *tmp = jpg_ready;
-                                jpg_ready = jpg_asm;
-                                jpg_asm = tmp;
-                                ready_bytes = total_bytes;
-                                has_ready = 1;
-                                diag_vid_frames_done++;
+                        if (accept) {
+                            u32 off = (u32)vpkt.pkt_idx * CHUNK_SIZE;
+                            memcpy(jpg_asm + off, vpkt.payload, vpkt.payload_len);
+                            got_mask[vpkt.pkt_idx] = 1;
+                            asm_count++;
+                            if (vpkt.pkt_idx == asm_total - 1) {
+                                asm_last_len = vpkt.payload_len;
                             }
-                            has_asm = 0;
-                            asm_count = 0;
+
+                            if (asm_count == asm_total && asm_last_len > 0) {
+                                u32 total_bytes = ((u32)(asm_total - 1) * CHUNK_SIZE) + asm_last_len;
+                                if (total_bytes <= MAX_JPEG_BYTES) {
+                                    u8 *tmp = jpg_ready;
+                                    jpg_ready = jpg_asm;
+                                    jpg_asm = tmp;
+                                    ready_bytes = total_bytes;
+                                    has_ready = 1;
+                                    diag_vid_frames_done++;
+                                }
+                                has_asm = 0;
+                                asm_count = 0;
+                            }
                         }
                     }
-                }
 
-                if (!sock_readable(sock_rx, 0)) {
-                    break;
+                    if (!sock_readable(sock_rx, 0)) {
+                        break;
+                    }
                 }
+            } else {
+                idle_ticks++;
             }
-        } else {
-            idle_ticks++;
-        }
-
-        if (audio_enabled) {
-            pump_audio(sock_aud, gs_active);
-        }
-
-        int drew = 0;
-        if (has_ready) {
-            has_ready = 0;
-            idle_ticks = 0;
-
-            u64 t0 = now_us();
-            int jw = 0, jh = 0, comp = 0;
-            unsigned char *pixels = stbi_load_from_memory(
-                jpg_ready, (int)ready_bytes, &jw, &jh, &comp, 4);
 
             if (audio_enabled) {
                 pump_audio(sock_aud, gs_active);
             }
 
-            if (pixels && jw > 0 && jw <= MAX_W && jh > 0 && jh <= MAX_H) {
-                if (!gs_active) {
-                    dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC,
-                                D_CTRL_STD_OFF, D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
-                    dmaKit_chan_init(DMA_CHANNEL_GIF);
-                    gsGlobal = gsKit_init_global();
-                    tex_fallback = (u32 *)memalign(128, TEX_MEM_BYTES);
-                    if (tex_fallback) {
-                        memset(tex_fallback, 0, TEX_MEM_BYTES);
-                    }
-                    setup_screen(gsGlobal, video_mode, &tex);
-                    gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
-                    gs_active = 1;
+            int drew = 0;
+            if (has_ready) {
+                has_ready = 0;
+                idle_ticks = 0;
+
+                u64 t0 = now_us();
+                int jw = 0, jh = 0;
+                int ok = decode_jpeg_to_ct16(jpg_ready, ready_bytes, tex_ct16_buf, &jw, &jh);
+
+                if (audio_enabled) {
+                    pump_audio(sock_aud, gs_active);
                 }
 
-                unsigned char *prev_pixels = active_pixels;
-                if (((unsigned long)pixels & 0xFU) == 0) {
-                    tex.Mem = (u32 *)pixels;
-                    active_pixels = pixels;
-                } else if (tex_fallback) {
-                    memcpy(tex_fallback, pixels, (size_t)jw * (size_t)jh * 4U);
-                    stbi_image_free(pixels);
-                    tex.Mem = tex_fallback;
-                    active_pixels = NULL;
-                } else {
-                    stbi_image_free(pixels);
-                    active_pixels = NULL;
-                    diag_dec_err++;
-                    continue;
-                }
-
-                tex.Width = (u32)jw;
-                tex.Height = (u32)jh;
-                tex.TBW = (u32)((jw + 63) / 64);
-                tex.PSM = GS_PSM_CT32;
-                tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
-
-                draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
-
-                if (prev_pixels) {
-                    stbi_image_free(prev_pixels);
-                }
-
-                drew = 1;
-                u64 t1 = now_us();
-                if (t1 >= t0 && (t1 - t0) < 5000000ULL) {
-                    stat_dec_us += (t1 - t0);
-                }
-                stat_frames++;
-            } else {
-                if (pixels) {
-                    stbi_image_free(pixels);
-                }
-                diag_dec_err++;
-            }
-        }
-
-        u64 t_now = now_us();
-        if (t_now >= stat_start_us && (t_now - stat_start_us) >= 1000000ULL) {
-            u64 dt = t_now - stat_start_us;
-            cur_fps_x10 = (u16)((stat_frames * 10000000ULL) / dt);
-            cur_dec_ms = stat_frames > 0 ? (u16)((stat_dec_us / stat_frames) / 1000ULL) : 0;
-            stat_start_us = t_now;
-            stat_frames = 0;
-            stat_dec_us = 0;
-        }
-
-        if (!pad_locked && (idle_ticks % 200 == 0)) {
-            pad_locked = try_lock_dualshock();
-        }
-
-        int pad_state = padGetState(0, 0);
-        int send_now = drew ||
-                       (t_now >= last_ctrl_us && (t_now - last_ctrl_us) >= (gs_active ? 16000ULL : 200000ULL)) ||
-                       (idle_ticks >= 16);
-        if (idle_ticks >= 16) {
-            idle_ticks = 0;
-        }
-
-        if (pad_state == PAD_STATE_STABLE || pad_state == PAD_STATE_FINDCTP1) {
-            if (padRead(0, 0, &buttons) != 0) {
-                u16 paddata = 0xFFFF ^ buttons.btns;
-
-                if ((paddata & PAD_L3) && (paddata & PAD_R3) && (paddata & PAD_START)) {
-                    break;
-                }
-
-                if (gs_active) {
-                    int tv_now = ((paddata & PAD_SELECT) && (paddata & PAD_L3));
-                    if (tv_now && !prev_toggle_vid) {
-                        video_mode = (video_mode == VMODE_480I) ? VMODE_480P : VMODE_480I;
+                if (ok && jw > 0 && jw <= MAX_W && jh > 0 && jh <= MAX_H) {
+                    if (!gs_active) {
+                        if (gsGlobal == NULL) {
+                            dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC,
+                                        D_CTRL_STD_OFF, D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
+                            dmaKit_chan_init(DMA_CHANNEL_GIF);
+                            gsGlobal = gsKit_init_global();
+                        }
                         setup_screen(gsGlobal, video_mode, &tex);
                         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
-                        draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
+                        gs_active = 1;
                     }
-                    prev_toggle_vid = tv_now;
 
-                    int tf_now = ((paddata & PAD_SELECT) && (paddata & PAD_R3));
-                    if (tf_now && !prev_toggle_flt) {
-                        filter_linear = !filter_linear;
-                        tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
-                        draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
-                    }
-                    prev_toggle_flt = tf_now;
+                    tex.Mem = (u32 *)tex_ct16_buf;
+                    tex.Width = (u32)jw;
+                    tex.Height = (u32)jh;
+                    tex.TBW = (u32)((jw + 63) / 64);
+                    tex.PSM = GS_PSM_CT16;
+                    tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
 
-                    int ta_now = ((paddata & PAD_SELECT) && (paddata & PAD_R1));
-                    if (ta_now && !prev_toggle_asp) {
-                        aspect_mode = (aspect_mode + 1) % 3;
-                        gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
-                        draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
-                    }
-                    prev_toggle_asp = ta_now;
+                    draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
 
-                    int tm_now = ((paddata & PAD_SELECT) && (paddata & PAD_L1));
-                    if (tm_now && !prev_toggle_mute) {
-                        audio_enabled = !audio_enabled;
-                        audio_mute = !audio_enabled;
-                        aud_head = 0;
-                        aud_count = 0;
-                        aud_has_seq = 0;
-                        cfg_byte = pack_pc_cfg(profile_idx, frame_mode, audio_enabled);
-                        if (audio_enabled) {
-                            if (!audio_ok) {
-                                init_audio();
-                            }
-                        } else if (audio_ok) {
-                            audsrv_stop_audio();
-                        }
+                    drew = 1;
+                    u64 t1 = now_us();
+                    if (t1 >= t0 && (t1 - t0) < 5000000ULL) {
+                        stat_dec_us += (t1 - t0);
                     }
-                    prev_toggle_mute = tm_now;
+                    stat_frames++;
+                } else {
+                    diag_dec_err++;
                 }
+            }
 
-                if (send_now) {
+            u64 t_now = now_us();
+            if (t_now >= stat_start_us && (t_now - stat_start_us) >= 1000000ULL) {
+                u64 dt = t_now - stat_start_us;
+                cur_fps_x10 = (u16)((stat_frames * 10000000ULL) / dt);
+                cur_dec_ms = stat_frames > 0 ? (u16)((stat_dec_us / stat_frames) / 1000ULL) : 0;
+                stat_start_us = t_now;
+                stat_frames = 0;
+                stat_dec_us = 0;
+            }
+
+            if (!pad_locked && (idle_ticks % 200 == 0)) {
+                pad_locked = try_lock_dualshock();
+            }
+
+            int pad_state = padGetState(0, 0);
+            int send_now = drew ||
+                           (t_now >= last_ctrl_us && (t_now - last_ctrl_us) >= (gs_active ? 16000ULL : 200000ULL)) ||
+                           (idle_ticks >= 16);
+            if (idle_ticks >= 16) {
+                idle_ticks = 0;
+            }
+
+            if (pad_state == PAD_STATE_STABLE || pad_state == PAD_STATE_FINDCTP1) {
+                if (padRead(0, 0, &buttons) != 0) {
+                    u16 paddata = 0xFFFF ^ buttons.btns;
+
+                    // Volta ao menu de configuracoes sem tentar sair para o LUNA
+                    if ((paddata & PAD_L3) && (paddata & PAD_R3) && (paddata & PAD_START)) {
+                        send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
+                                  0, 0, (u8)video_mode, cfg_byte);
+                        break;
+                    }
+
+                    if (gs_active) {
+                        int tv_now = ((paddata & PAD_SELECT) && (paddata & PAD_L3));
+                        if (tv_now && !prev_toggle_vid) {
+                            video_mode = (video_mode == VMODE_480I) ? VMODE_480P : VMODE_480I;
+                            setup_screen(gsGlobal, video_mode, &tex);
+                            gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
+                            draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
+                        }
+                        prev_toggle_vid = tv_now;
+
+                        int tf_now = ((paddata & PAD_SELECT) && (paddata & PAD_R3));
+                        if (tf_now && !prev_toggle_flt) {
+                            filter_linear = !filter_linear;
+                            tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
+                            draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
+                        }
+                        prev_toggle_flt = tf_now;
+
+                        int ta_now = ((paddata & PAD_SELECT) && (paddata & PAD_R1));
+                        if (ta_now && !prev_toggle_asp) {
+                            aspect_mode = (aspect_mode + 1) % 3;
+                            gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
+                            draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
+                        }
+                        prev_toggle_asp = ta_now;
+
+                        int tm_now = ((paddata & PAD_SELECT) && (paddata & PAD_L1));
+                        if (tm_now && !prev_toggle_mute) {
+                            audio_enabled = !audio_enabled;
+                            audio_mute = !audio_enabled;
+                            aud_head = 0;
+                            aud_count = 0;
+                            aud_has_seq = 0;
+                            cfg_byte = pack_pc_cfg(profile_idx, 0, audio_enabled, pc_720p);
+                            if (audio_enabled) {
+                                if (!audio_ok) {
+                                    init_audio();
+                                }
+                            } else if (audio_ok) {
+                                audsrv_stop_audio();
+                            }
+                        }
+                        prev_toggle_mute = tm_now;
+                    }
+
+                    if (send_now) {
+                        last_ctrl_us = t_now;
+                        send_ctrl(sock_tx, &addr_pc, paddata,
+                                  buttons.ljoy_h, buttons.ljoy_v,
+                                  buttons.rjoy_h, buttons.rjoy_v,
+                                  cur_fps_x10, cur_dec_ms, (u8)video_mode, cfg_byte);
+                    }
+                } else if (!gs_active && send_now) {
                     last_ctrl_us = t_now;
-                    send_ctrl(sock_tx, &addr_pc, paddata,
-                              buttons.ljoy_h, buttons.ljoy_v,
-                              buttons.rjoy_h, buttons.rjoy_v,
+                    send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
                               cur_fps_x10, cur_dec_ms, (u8)video_mode, cfg_byte);
                 }
             } else if (!gs_active && send_now) {
@@ -1119,32 +1617,20 @@ int main(int argc, char *argv[]) {
                 send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
                           cur_fps_x10, cur_dec_ms, (u8)video_mode, cfg_byte);
             }
-        } else if (!gs_active && send_now) {
-            last_ctrl_us = t_now;
-            send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
-                      cur_fps_x10, cur_dec_ms, (u8)video_mode, cfg_byte);
-        }
 
-        if (!gs_active) {
-            diag_ticks++;
-            if ((t_now >= last_diag_us && (t_now - last_diag_us) >= 250000ULL) || diag_ticks >= 120) {
-                last_diag_us = t_now;
-                diag_ticks = 0;
-                draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, pad_state,
-                          profile_idx, frame_mode, tv_size_idx, audio_enabled);
+            if (!gs_active) {
+                diag_ticks++;
+                if ((t_now >= last_diag_us && (t_now - last_diag_us) >= 250000ULL) || diag_ticks >= 120) {
+                    last_diag_us = t_now;
+                    diag_ticks = 0;
+                    draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, pad_state,
+                              profile_idx, pc_720p, tv_size_idx, audio_enabled);
+                }
             }
         }
-    }
 
-    if (active_pixels) {
-        stbi_image_free(active_pixels);
-    }
-    if (tex_fallback) {
-        free(tex_fallback);
-    }
-    if (sock_rx >= 0) lwip_close(sock_rx);
-    if (sock_aud >= 0) lwip_close(sock_aud);
-    if (sock_tx >= 0) lwip_close(sock_tx);
-    exit_to_luna();
-    return 0;
-}
+        // Preparacao limpa antes de redesenhar o menu de configuracoes
+        if (audio_ok) {
+            audsrv_stop_audio();
+        }
+        if (
