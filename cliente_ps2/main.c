@@ -36,7 +36,7 @@ extern unsigned int size_smap_irx;
 extern unsigned char audsrv_irx[];
 extern unsigned int size_audsrv_irx;
 
-// Fase 6.4: Menu inicial completo no controle + Stretch/Barras/Corte 4:3 + Zoom 4K
+// PCPS2STREAM BY DASHJEEP - Fase 6.7 (Quality Low Screen + Previa no menu)
 #define MAX_W             640
 #define MAX_H             480
 #define TEX_ALLOC_H       512
@@ -74,8 +74,9 @@ extern unsigned int size_audsrv_irx;
 #define ASP_BARS          1 // 16:9 com barras horizontais (sem esticar)
 #define ASP_CROP43        2 // Corte lateral 4:3 (tela cheia sem esticar)
 
-#define NUM_PROFILES      6
-#define NUM_ZOOMS         4
+#define NUM_PROFILES      8
+#define NUM_FRAMES        4
+#define NUM_TV_SIZES      5
 
 #ifdef MSG_DONTWAIT
 #define RECV_FLAGS        MSG_DONTWAIT
@@ -103,7 +104,7 @@ typedef struct __attribute__((packed)) {
     u16 ps2_fps_x10;
     u16 dec_ms;
     u8  video_mode;
-    u8  reserved; // bit7=1 | bits3-4=zoom (0..3) | bits0-2=perfil (0..5)
+    u8  reserved; // bit7=1 | bit5=audio | bits3-4=enquadramento (0..3) | bits0-2=perfil (0..7)
 } CtrlPacket;
 
 typedef struct {
@@ -115,21 +116,47 @@ typedef struct {
 static const char *PROFILE_LABELS[NUM_PROFILES] = {
     "DVD     512x288 (Equil. visual)",
     "NITIDO  512x288 4:2:2 (Cores)  ",
-    "LEITURA 640x360 (Mais nitido)  ",
+    "LEITURA 640x360 (Max nitidez)  ",
+    "LOW-SCR 368x208 Q85 (Qual+FPS) ",
+    "HD-LITE 448x256 (Nitido+Leve)  ",
     "MEDIO   384x216 (Mais FPS)     ",
     "ARCADE  320x240 (4:3 cheio)    ",
     "FPS30   320x180 (Max FPS)      "
 };
 
-static const char *ZOOM_LABELS[NUM_ZOOMS] = {
-    "Tela Inteira (4K -> PS2)       ",
-    "Zoom 2x Mouse (1080p na TV)    ",
-    "Zoom 3x Mouse (720p legivel!)  ",
-    "Zoom 2x Centro (Fixo p/ jogos) "
+static const int PROFILE_EST_FPS[NUM_PROFILES] = {
+    17, 15, 12, 28, 22, 25, 28, 30
+};
+
+static const char *TV_SIZE_LABELS[NUM_TV_SIZES] = {
+    "100% Tela Cheia (Preenche 4K)  ",
+    "85%  Grande (Margem leve)      ",
+    "75%  Media (Equilibrio)        ",
+    "65%  Low Screen (Nitido+FPS)   ",
+    "55%  Compacta (Max nitidez)    "
+};
+
+static const float TV_SIZE_SCALES[NUM_TV_SIZES] = {
+    1.00f, 0.85f, 0.75f, 0.65f, 0.55f
+};
+
+static const int TV_BOX_COLS[NUM_TV_SIZES] = {
+    44, 38, 32, 26, 22
+};
+
+static const int TV_BOX_ROWS[NUM_TV_SIZES] = {
+    6, 5, 5, 4, 4
+};
+
+static const char *FRAME_LABELS[NUM_FRAMES] = {
+    "Tela Inteira (Jogo completo)   ",
+    "Zoom 1.25x Centro (Foco sutil) ",
+    "Zoom 1.5x Centro (HUD maior)   ",
+    "Centro 4:3 (Preenche TV)       "
 };
 
 static const char *ASPECT_LABELS[3] = {
-    "STRETCH (Tela Cheia total)     ",
+    "STRETCH (Preenche o quadro)    ",
     "BARRAS 16:9 (Sem esticar)      ",
     "CORTE 4:3 (Cheia sem distorcer)"
 };
@@ -137,6 +164,11 @@ static const char *ASPECT_LABELS[3] = {
 static const char *FILTER_LABELS[2] = {
     "NITIDO (Nearest - letras vivas)",
     "SUAVE  (Linear - macio)        "
+};
+
+static const char *AUDIO_LABELS[2] = {
+    "DESATIVADO (+1 a 3 FPS)        ",
+    "ATIVADO (24kHz stereo)         "
 };
 
 static char padBuf[256] __attribute__((aligned(64)));
@@ -155,7 +187,7 @@ static int aud_count = 0;
 static int aud_has_seq = 0;
 static u16 aud_last_rx_seq = 0;
 static int audio_ok = 0;
-static int audio_mute = 0;
+static int audio_mute = 1;
 
 static int mod_id_aud = -99, mod_ret_aud = -99;
 static int mod_id_dev9 = -99, mod_ret_dev9 = -99;
@@ -174,8 +206,11 @@ static u32 diag_last_vid_magic = 0;
 static u32 diag_aud_rx = 0;
 static u32 diag_aud_ok = 0;
 
-static u8 pack_pc_cfg(int profile_idx, int zoom_idx) {
-    return (u8)(0x80U | (((u8)zoom_idx & 0x03U) << 3) | ((u8)profile_idx & 0x07U));
+static u8 pack_pc_cfg(int profile_idx, int frame_mode, int audio_enabled) {
+    return (u8)(0x80U |
+                (audio_enabled ? 0x20U : 0x00U) |
+                (((u8)frame_mode & 0x03U) << 3) |
+                ((u8)profile_idx & 0x07U));
 }
 
 static u64 now_us(void) {
@@ -255,6 +290,9 @@ static void init_iop(void) {
 }
 
 static void init_audio(void) {
+    if (audio_ok) {
+        return;
+    }
     if (audsrv_init() != 0) {
         audio_ok = 0;
         return;
@@ -384,8 +422,71 @@ static int try_lock_dualshock(void) {
     return 0;
 }
 
+static void render_tv_preview_box(int tv_size_idx, int profile_idx, int audio_enabled) {
+    int bw = TV_BOX_COLS[tv_size_idx];
+    int bh = TV_BOX_ROWS[tv_size_idx];
+    int left_col = 40 - (bw / 2);
+
+    char line[76];
+    for (int r = 0; r < 6; r++) {
+        memset(line, ' ', 72);
+        line[72] = '\0';
+
+        if (r < bh) {
+            int c0 = left_col - 2;
+            int c1 = c0 + bw - 1;
+            if (c0 < 0) c0 = 0;
+            if (c1 > 71) c1 = 71;
+
+            if (r == 0 || r == bh - 1) {
+                line[c0] = '+';
+                for (int c = c0 + 1; c < c1; c++) {
+                    line[c] = '-';
+                }
+                line[c1] = '+';
+            } else {
+                line[c0] = '|';
+                line[c1] = '|';
+                if (r == bh / 2) {
+                    const char *tag = (tv_size_idx == 0) ? "100% CHEIA" :
+                                      (tv_size_idx == 1) ? "85% GRANDE" :
+                                      (tv_size_idx == 2) ? "75% MEDIA"  :
+                                      (tv_size_idx == 3) ? "65% LOW-SCR" : "55% COMPACTA";
+                    int tlen = (int)strlen(tag);
+                    int tc = c0 + ((bw - tlen) / 2);
+                    if (tc > c0 && tc + tlen < c1) {
+                        memcpy(line + tc, tag, (size_t)tlen);
+                    }
+                }
+            }
+        }
+
+        scr_setXY(2, 16 + r);
+        scr_printf("%s\n", line);
+    }
+
+    int est_fps = PROFILE_EST_FPS[profile_idx] - (audio_enabled ? 2 : 0);
+    if (est_fps < 10) est_fps = 10;
+
+    const char *look_desc = "Nitido estilo PSP/PS2 (sem borrao)";
+    if (tv_size_idx == 0 && (profile_idx == 3 || profile_idx >= 5)) {
+        look_desc = "Esticado em 4K (pode parecer borrado)";
+    } else if (tv_size_idx == 0 && profile_idx <= 2) {
+        look_desc = "Tela cheia nitida (FPS mais baixo)";
+    } else if (tv_size_idx <= 2 && profile_idx <= 4) {
+        look_desc = "Equilibrio otimo: quadro grande e limpo";
+    } else if (tv_size_idx >= 3) {
+        look_desc = "Janela compacta: maxima nitidez + FPS";
+    }
+
+    scr_setXY(2, 22);
+    scr_printf("  Previa: ~%2d FPS | %-46s\n", est_fps, look_desc);
+}
+
 static void render_menu_items(int cursor, int vm_idx, int aspect_mode,
-                              int filter_linear, int profile_idx, int zoom_idx) {
+                              int tv_size_idx, int filter_linear,
+                              int profile_idx, int frame_mode,
+                              int audio_enabled) {
     const char *vm_label = "480p (Progressivo)             ";
     if (vm_idx == 1) {
         vm_label = "480i (Entrelacado seguro)      ";
@@ -393,24 +494,31 @@ static void render_menu_items(int cursor, int vm_idx, int aspect_mode,
         vm_label = "576p (PAL Progressivo)         ";
     }
 
-    scr_setXY(2, 9);
+    scr_setXY(2, 8);
     scr_printf("%s Video   : < %s >\n", (cursor == 0) ? ">>" : "  ", vm_label);
     scr_printf("%s Tela    : < %s >\n", (cursor == 1) ? ">>" : "  ", ASPECT_LABELS[aspect_mode]);
-    scr_printf("%s Filtro  : < %s >\n", (cursor == 2) ? ">>" : "  ", FILTER_LABELS[filter_linear]);
-    scr_printf("%s Perfil  : < %s >\n", (cursor == 3) ? ">>" : "  ", PROFILE_LABELS[profile_idx]);
-    scr_printf("%s Zoom PC : < %s >\n", (cursor == 4) ? ">>" : "  ", ZOOM_LABELS[zoom_idx]);
+    scr_printf("%s Tam. TV : < %s >\n", (cursor == 2) ? ">>" : "  ", TV_SIZE_LABELS[tv_size_idx]);
+    scr_printf("%s Filtro  : < %s >\n", (cursor == 3) ? ">>" : "  ", FILTER_LABELS[filter_linear]);
+    scr_printf("%s Perfil  : < %s >\n", (cursor == 4) ? ">>" : "  ", PROFILE_LABELS[profile_idx]);
+    scr_printf("%s Enquadr.: < %s >\n", (cursor == 5) ? ">>" : "  ", FRAME_LABELS[frame_mode]);
+    scr_printf("%s Audio   : < %s >\n", (cursor == 6) ? ">>" : "  ", AUDIO_LABELS[audio_enabled]);
+
+    render_tv_preview_box(tv_size_idx, profile_idx, audio_enabled);
 }
 
 static void ask_startup_menu(int *pad_locked, int *out_vmode,
-                             int *out_aspect, int *out_filter,
-                             int *out_profile, int *out_zoom) {
+                             int *out_aspect, int *out_tv_size,
+                             int *out_filter, int *out_profile,
+                             int *out_frame, int *out_audio) {
     struct padButtonStatus buttons;
-    int cursor = 0;
+    int cursor = 2;        // Ja comeca apontando para Tam. TV para facilitar o ajuste
     int vm_idx = 0;        // 0=480p, 1=480i, 2=576p
     int aspect_mode = ASP_STRETCH;
+    int tv_size_idx = 3;   // Padrao: 65% Low Screen (Nitido + FPS)
     int filter_linear = 0; // Padrao: Nearest (letras mais vivas)
-    int profile_idx = 0;   // Padrao: DVD 512x288
-    int zoom_idx = 2;      // Padrao: Zoom 3x Mouse (720p legivel em tela 4K!)
+    int profile_idx = 3;   // Padrao: LOW-SCR 368x208 Q85 (Qual+FPS)
+    int frame_mode = 0;    // Padrao: Tela Inteira (Jogo completo)
+    int audio_enabled = 0; // Padrao: DESATIVADO (+1 a 3 FPS)
 
 #ifdef GS_MODE_DTV_576P
     const int num_vmodes = 3;
@@ -420,24 +528,19 @@ static void ask_startup_menu(int *pad_locked, int *out_vmode,
 
     init_scr();
     scr_clear();
-    scr_setXY(2, 2);
+    scr_setXY(2, 1);
     scr_printf("==================================================\n");
-    scr_printf("  PStream PS2 - Fase 6.4 (Menu + Stretch + Zoom)  \n");
+    scr_printf("             PCPS2STREAM BY DASHJEEP              \n");
     scr_printf("==================================================\n");
-    scr_printf("  PS2: %s   ->   PC: %s\n\n", PS2_IP, PC_IP);
-    scr_printf("  D-Pad Cima/Baixo: escolher | Esq/Dir: alterar\n");
-    scr_printf("  [ X ] ou [ START ]: Iniciar Streaming\n");
+    scr_printf("  PS2: %s -> PC: %s | [X]/[START] Iniciar\n", PS2_IP, PC_IP);
+    scr_printf("  Cima/Baixo: opcao | Esq/Dir: mudar (Tam. TV = previa)\n");
 
-    render_menu_items(cursor, vm_idx, aspect_mode, filter_linear, profile_idx, zoom_idx);
+    render_menu_items(cursor, vm_idx, aspect_mode, tv_size_idx,
+                      filter_linear, profile_idx, frame_mode, audio_enabled);
 
-    scr_setXY(2, 16);
-    scr_printf("Atalhos depois de entrar:\n");
-    scr_printf("  SELECT + L3     : Alternar 480p / 480i\n");
-    scr_printf("  SELECT + R3     : Filtro Nitido / Suave\n");
-    scr_printf("  SELECT + R1     : Stretch / Barras / Corte 4:3\n");
-    scr_printf("  SELECT + L1     : Mudo / Som\n");
-    scr_printf("  L3 + R3 + START : Voltar para o LUNA\n\n");
-    scr_printf("  Aguardando controle na Porta 1...               \n");
+    scr_setXY(2, 24);
+    scr_printf("  No jogo: SELECT+L3(480p/i) R3(Filtro) R1(Tela) L1(Som)\n");
+    scr_printf("  Aguardando controle na Porta 1... (Sair: L3+R3+START) \n");
 
     sleep_ms(250);
 
@@ -453,8 +556,8 @@ static void ask_startup_menu(int *pad_locked, int *out_vmode,
         int state = padGetState(0, 0);
         if (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1) {
             if (!status_printed) {
-                scr_setXY(2, 23);
-                scr_printf("  Controle pronto! Ajuste e aperte X ou START.    \n");
+                scr_setXY(2, 25);
+                scr_printf("  Controle pronto! Ajuste e aperte X ou START.          \n");
                 status_printed = 1;
             }
 
@@ -473,37 +576,44 @@ static void ask_startup_menu(int *pad_locked, int *out_vmode,
 
                     int changed = 0;
                     if (pressed & PAD_UP) {
-                        cursor = (cursor + 4) % 5;
+                        cursor = (cursor + 6) % 7;
                         changed = 1;
                     } else if (pressed & PAD_DOWN) {
-                        cursor = (cursor + 1) % 5;
+                        cursor = (cursor + 1) % 7;
                         changed = 1;
                     } else if (pressed & PAD_LEFT) {
                         if (cursor == 0) vm_idx = (vm_idx + num_vmodes - 1) % num_vmodes;
                         else if (cursor == 1) aspect_mode = (aspect_mode + 2) % 3;
-                        else if (cursor == 2) filter_linear = !filter_linear;
-                        else if (cursor == 3) profile_idx = (profile_idx + NUM_PROFILES - 1) % NUM_PROFILES;
-                        else if (cursor == 4) zoom_idx = (zoom_idx + NUM_ZOOMS - 1) % NUM_ZOOMS;
+                        else if (cursor == 2) tv_size_idx = (tv_size_idx + NUM_TV_SIZES - 1) % NUM_TV_SIZES;
+                        else if (cursor == 3) filter_linear = !filter_linear;
+                        else if (cursor == 4) profile_idx = (profile_idx + NUM_PROFILES - 1) % NUM_PROFILES;
+                        else if (cursor == 5) frame_mode = (frame_mode + NUM_FRAMES - 1) % NUM_FRAMES;
+                        else if (cursor == 6) audio_enabled = !audio_enabled;
                         changed = 1;
                     } else if (pressed & PAD_RIGHT) {
                         if (cursor == 0) vm_idx = (vm_idx + 1) % num_vmodes;
                         else if (cursor == 1) aspect_mode = (aspect_mode + 1) % 3;
-                        else if (cursor == 2) filter_linear = !filter_linear;
-                        else if (cursor == 3) profile_idx = (profile_idx + 1) % NUM_PROFILES;
-                        else if (cursor == 4) zoom_idx = (zoom_idx + 1) % NUM_ZOOMS;
+                        else if (cursor == 2) tv_size_idx = (tv_size_idx + 1) % NUM_TV_SIZES;
+                        else if (cursor == 3) filter_linear = !filter_linear;
+                        else if (cursor == 4) profile_idx = (profile_idx + 1) % NUM_PROFILES;
+                        else if (cursor == 5) frame_mode = (frame_mode + 1) % NUM_FRAMES;
+                        else if (cursor == 6) audio_enabled = !audio_enabled;
                         changed = 1;
                     } else if (pressed & (PAD_CROSS | PAD_START)) {
                         sleep_ms(120);
                         *out_vmode = (vm_idx == 0) ? VMODE_480P : (vm_idx == 1 ? VMODE_480I : VMODE_576P);
                         *out_aspect = aspect_mode;
+                        *out_tv_size = tv_size_idx;
                         *out_filter = filter_linear;
                         *out_profile = profile_idx;
-                        *out_zoom = zoom_idx;
+                        *out_frame = frame_mode;
+                        *out_audio = audio_enabled;
                         return;
                     }
 
                     if (changed) {
-                        render_menu_items(cursor, vm_idx, aspect_mode, filter_linear, profile_idx, zoom_idx);
+                        render_menu_items(cursor, vm_idx, aspect_mode, tv_size_idx,
+                                          filter_linear, profile_idx, frame_mode, audio_enabled);
                     }
                 }
             }
@@ -577,18 +687,26 @@ static int send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
     return s;
 }
 
-static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_mode) {
-    float y0 = 0.0f;
-    float y1 = (float)gsGlobal->Height;
+static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_mode, float tv_scale) {
+    float full_w = (float)gsGlobal->Width;
+    float full_h = (float)gsGlobal->Height;
+    float box_w = full_w * tv_scale;
+    float box_h = full_h * tv_scale;
+
+    float x0 = (full_w - box_w) * 0.5f;
+    float x1 = x0 + box_w;
+    float y0 = (full_h - box_h) * 0.5f;
+    float y1 = y0 + box_h;
+
     float u0 = 0.5f;
     float u1 = (float)tex->Width - 0.5f;
     float v0 = 0.5f;
     float v1 = (float)tex->Height - 0.5f;
 
     if (aspect_mode == ASP_BARS && (tex->Width * 3U > tex->Height * 4U)) {
-        float bar = (float)gsGlobal->Height * 0.125f;
-        y0 = bar;
-        y1 = (float)gsGlobal->Height - bar;
+        float bar = box_h * 0.125f;
+        y0 += bar;
+        y1 -= bar;
     } else if (aspect_mode == ASP_CROP43 && (tex->Width * 3U > tex->Height * 4U)) {
         float target_w = (float)tex->Height * (4.0f / 3.0f);
         float crop_x = ((float)tex->Width - target_w) * 0.5f;
@@ -601,27 +719,28 @@ static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_mode) {
     FlushCache(0);
     gsKit_texture_upload(gsGlobal, tex);
     gsKit_prim_sprite_texture(gsGlobal, tex,
-        0.0f, y0,
+        x0, y0,
         u0, v0,
-        (float)gsGlobal->Width, y1,
+        x1, y1,
         u1, v1,
         1, GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
 }
 
 static void draw_diag(int sock_rx, int bind_rx, int sock_aud, int bind_aud,
-                      int sock_tx, int pad_state, int profile_idx, int zoom_idx) {
+                      int sock_tx, int pad_state, int profile_idx,
+                      int frame_mode, int tv_size_idx, int audio_enabled) {
     link_status = check_eth_link();
     scr_setXY(2, 6);
     scr_printf("IRX aud:%d/%d  d9:%d/%d  nm:%d/%d  sm:%d/%d    \n",
                mod_id_aud, mod_ret_aud, mod_id_dev9, mod_ret_dev9,
                mod_id_netman, mod_ret_netman, mod_id_smap, mod_ret_smap);
-    scr_printf("AudioInit: %d   Link: %d   PadState: %d        \n",
-               audio_ok, link_status, pad_state);
+    scr_printf("AudioCfg:%s (init=%d)  Link:%d  Pad:%d     \n",
+               audio_enabled ? "ON " : "OFF", audio_ok, link_status, pad_state);
     scr_printf("SockRX:%d (bind=%d)  AUD:%d (bind=%d)  TX:%d  \n",
                sock_rx, bind_rx, sock_aud, bind_aud, sock_tx);
-    scr_printf("Cfg -> Perfil:%d  Zoom:%d                        \n",
-               profile_idx, zoom_idx);
+    scr_printf("Cfg -> Perfil:%d  Enq:%d  TamTV:%d               \n",
+               profile_idx, frame_mode, tv_size_idx);
     scr_printf("\n");
     scr_printf("CTRL_TX : %-8lu  (ultimo sendto=%d)          \n",
                (unsigned long)diag_ctrl_tx, diag_ctrl_last);
@@ -661,22 +780,28 @@ int main(int argc, char *argv[]) {
 
     int video_mode = VMODE_480P;
     int aspect_mode = ASP_STRETCH;
+    int tv_size_idx = 3;
     int filter_linear = 0;
-    int profile_idx = 0;
-    int zoom_idx = 2;
+    int profile_idx = 3;
+    int frame_mode = 0;
+    int audio_enabled = 0;
 
-    ask_startup_menu(&pad_locked, &video_mode, &aspect_mode, &filter_linear,
-                     &profile_idx, &zoom_idx);
-    u8 cfg_byte = pack_pc_cfg(profile_idx, zoom_idx);
+    ask_startup_menu(&pad_locked, &video_mode, &aspect_mode, &tv_size_idx,
+                     &filter_linear, &profile_idx, &frame_mode, &audio_enabled);
+    audio_mute = !audio_enabled;
+    float tv_scale = TV_SIZE_SCALES[tv_size_idx];
+    u8 cfg_byte = pack_pc_cfg(profile_idx, frame_mode, audio_enabled);
 
     scr_clear();
-    scr_setXY(2, 2);
-    scr_printf("==============================================\n");
-    scr_printf("  PStream Fase 6.4 - Diagnostico de Rede      \n");
-    scr_printf("==============================================\n");
+    scr_setXY(2, 1);
+    scr_printf("==================================================\n");
+    scr_printf("             PCPS2STREAM BY DASHJEEP              \n");
+    scr_printf("==================================================\n");
     scr_printf("  PS2 %s -> PC %s (Subindo rede...)\n", PS2_IP, PC_IP);
 
-    init_audio();
+    if (audio_enabled) {
+        init_audio();
+    }
     init_network();
 
     int sock_rx = socket(AF_INET, SOCK_DGRAM, 0);
@@ -710,7 +835,7 @@ int main(int argc, char *argv[]) {
 
     send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128, 0, 0, (u8)video_mode, cfg_byte);
     draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, padGetState(0, 0),
-              profile_idx, zoom_idx);
+              profile_idx, frame_mode, tv_size_idx, audio_enabled);
 
     GSGLOBAL *gsGlobal = NULL;
     GSTEXTURE tex;
@@ -832,7 +957,9 @@ int main(int argc, char *argv[]) {
             idle_ticks++;
         }
 
-        pump_audio(sock_aud, gs_active);
+        if (audio_enabled) {
+            pump_audio(sock_aud, gs_active);
+        }
 
         int drew = 0;
         if (has_ready) {
@@ -844,7 +971,9 @@ int main(int argc, char *argv[]) {
             unsigned char *pixels = stbi_load_from_memory(
                 jpg_ready, (int)ready_bytes, &jw, &jh, &comp, 4);
 
-            pump_audio(sock_aud, gs_active);
+            if (audio_enabled) {
+                pump_audio(sock_aud, gs_active);
+            }
 
             if (pixels && jw > 0 && jw <= MAX_W && jh > 0 && jh <= MAX_H) {
                 if (!gs_active) {
@@ -883,7 +1012,7 @@ int main(int argc, char *argv[]) {
                 tex.PSM = GS_PSM_CT32;
                 tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
 
-                draw_texture(gsGlobal, &tex, aspect_mode);
+                draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
 
                 if (prev_pixels) {
                     stbi_image_free(prev_pixels);
@@ -939,7 +1068,7 @@ int main(int argc, char *argv[]) {
                         video_mode = (video_mode == VMODE_480I) ? VMODE_480P : VMODE_480I;
                         setup_screen(gsGlobal, video_mode, &tex);
                         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
-                        draw_texture(gsGlobal, &tex, aspect_mode);
+                        draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
                     }
                     prev_toggle_vid = tv_now;
 
@@ -947,7 +1076,7 @@ int main(int argc, char *argv[]) {
                     if (tf_now && !prev_toggle_flt) {
                         filter_linear = !filter_linear;
                         tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
-                        draw_texture(gsGlobal, &tex, aspect_mode);
+                        draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
                     }
                     prev_toggle_flt = tf_now;
 
@@ -955,16 +1084,23 @@ int main(int argc, char *argv[]) {
                     if (ta_now && !prev_toggle_asp) {
                         aspect_mode = (aspect_mode + 1) % 3;
                         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
-                        draw_texture(gsGlobal, &tex, aspect_mode);
+                        draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
                     }
                     prev_toggle_asp = ta_now;
 
                     int tm_now = ((paddata & PAD_SELECT) && (paddata & PAD_L1));
                     if (tm_now && !prev_toggle_mute) {
-                        audio_mute = !audio_mute;
+                        audio_enabled = !audio_enabled;
+                        audio_mute = !audio_enabled;
                         aud_head = 0;
                         aud_count = 0;
-                        if (audio_ok && audio_mute) {
+                        aud_has_seq = 0;
+                        cfg_byte = pack_pc_cfg(profile_idx, frame_mode, audio_enabled);
+                        if (audio_enabled) {
+                            if (!audio_ok) {
+                                init_audio();
+                            }
+                        } else if (audio_ok) {
                             audsrv_stop_audio();
                         }
                     }
@@ -995,7 +1131,7 @@ int main(int argc, char *argv[]) {
                 last_diag_us = t_now;
                 diag_ticks = 0;
                 draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, pad_state,
-                          profile_idx, zoom_idx);
+                          profile_idx, frame_mode, tv_size_idx, audio_enabled);
             }
         }
     }
