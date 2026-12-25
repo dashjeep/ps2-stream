@@ -18,7 +18,6 @@
 #include <gsKit.h>
 #include <dmaKit.h>
 
-// Aloca pixels ja alinhados em 16 bytes para upload DMA direto (sem memcpy extra)
 #define STBI_MALLOC(sz)       memalign(16, (sz))
 #define STBI_REALLOC(p,sz)    realloc((p), (sz))
 #define STBI_FREE(p)          free((p))
@@ -37,7 +36,7 @@ extern unsigned int size_smap_irx;
 extern unsigned char audsrv_irx[];
 extern unsigned int size_audsrv_irx;
 
-// Fase 6.1: Mesmo protocolo da Fase 6 (Zero-Copy + Audio 24kHz) + Rede segura + Diagnostico na TV
+// Fase 6.4: Menu inicial completo no controle + Stretch/Barras/Corte 4:3 + Zoom 4K
 #define MAX_W             640
 #define MAX_H             480
 #define TEX_ALLOC_H       512
@@ -71,6 +70,13 @@ extern unsigned int size_audsrv_irx;
 #define VMODE_480P        1
 #define VMODE_576P        2
 
+#define ASP_STRETCH       0 // Tela cheia esticada (sem barras)
+#define ASP_BARS          1 // 16:9 com barras horizontais (sem esticar)
+#define ASP_CROP43        2 // Corte lateral 4:3 (tela cheia sem esticar)
+
+#define NUM_PROFILES      6
+#define NUM_ZOOMS         4
+
 #ifdef MSG_DONTWAIT
 #define RECV_FLAGS        MSG_DONTWAIT
 #else
@@ -97,7 +103,7 @@ typedef struct __attribute__((packed)) {
     u16 ps2_fps_x10;
     u16 dec_ms;
     u8  video_mode;
-    u8  reserved;
+    u8  reserved; // bit7=1 | bits3-4=zoom (0..3) | bits0-2=perfil (0..5)
 } CtrlPacket;
 
 typedef struct {
@@ -105,6 +111,33 @@ typedef struct {
     u16 len;
     u16 seq;
 } AudSlot;
+
+static const char *PROFILE_LABELS[NUM_PROFILES] = {
+    "DVD     512x288 (Equil. visual)",
+    "NITIDO  512x288 4:2:2 (Cores)  ",
+    "LEITURA 640x360 (Mais nitido)  ",
+    "MEDIO   384x216 (Mais FPS)     ",
+    "ARCADE  320x240 (4:3 cheio)    ",
+    "FPS30   320x180 (Max FPS)      "
+};
+
+static const char *ZOOM_LABELS[NUM_ZOOMS] = {
+    "Tela Inteira (4K -> PS2)       ",
+    "Zoom 2x Mouse (1080p na TV)    ",
+    "Zoom 3x Mouse (720p legivel!)  ",
+    "Zoom 2x Centro (Fixo p/ jogos) "
+};
+
+static const char *ASPECT_LABELS[3] = {
+    "STRETCH (Tela Cheia total)     ",
+    "BARRAS 16:9 (Sem esticar)      ",
+    "CORTE 4:3 (Cheia sem distorcer)"
+};
+
+static const char *FILTER_LABELS[2] = {
+    "NITIDO (Nearest - letras vivas)",
+    "SUAVE  (Linear - macio)        "
+};
 
 static char padBuf[256] __attribute__((aligned(64)));
 static VideoPacket vpkt __attribute__((aligned(16)));
@@ -124,7 +157,6 @@ static u16 aud_last_rx_seq = 0;
 static int audio_ok = 0;
 static int audio_mute = 0;
 
-// Diagnostico de boot/rede
 static int mod_id_aud = -99, mod_ret_aud = -99;
 static int mod_id_dev9 = -99, mod_ret_dev9 = -99;
 static int mod_id_netman = -99, mod_ret_netman = -99;
@@ -141,6 +173,10 @@ static int diag_last_vid_len = 0;
 static u32 diag_last_vid_magic = 0;
 static u32 diag_aud_rx = 0;
 static u32 diag_aud_ok = 0;
+
+static u8 pack_pc_cfg(int profile_idx, int zoom_idx) {
+    return (u8)(0x80U | (((u8)zoom_idx & 0x03U) << 3) | ((u8)profile_idx & 0x07U));
+}
 
 static u64 now_us(void) {
     struct timeval tv;
@@ -241,7 +277,6 @@ static void init_network(void) {
 
     ps2ipInit(&ip, &nm, &gw);
 
-    // Da tempo para o PHY/cabo subir antes de abrir/enviar UDP
     int tries = 0;
     while (tries < 20) {
         link_status = check_eth_link();
@@ -349,34 +384,67 @@ static int try_lock_dualshock(void) {
     return 0;
 }
 
-static int ask_video_mode(int *pad_locked) {
+static void render_menu_items(int cursor, int vm_idx, int aspect_mode,
+                              int filter_linear, int profile_idx, int zoom_idx) {
+    const char *vm_label = "480p (Progressivo)             ";
+    if (vm_idx == 1) {
+        vm_label = "480i (Entrelacado seguro)      ";
+    } else if (vm_idx == 2) {
+        vm_label = "576p (PAL Progressivo)         ";
+    }
+
+    scr_setXY(2, 9);
+    scr_printf("%s Video   : < %s >\n", (cursor == 0) ? ">>" : "  ", vm_label);
+    scr_printf("%s Tela    : < %s >\n", (cursor == 1) ? ">>" : "  ", ASPECT_LABELS[aspect_mode]);
+    scr_printf("%s Filtro  : < %s >\n", (cursor == 2) ? ">>" : "  ", FILTER_LABELS[filter_linear]);
+    scr_printf("%s Perfil  : < %s >\n", (cursor == 3) ? ">>" : "  ", PROFILE_LABELS[profile_idx]);
+    scr_printf("%s Zoom PC : < %s >\n", (cursor == 4) ? ">>" : "  ", ZOOM_LABELS[zoom_idx]);
+}
+
+static void ask_startup_menu(int *pad_locked, int *out_vmode,
+                             int *out_aspect, int *out_filter,
+                             int *out_profile, int *out_zoom) {
     struct padButtonStatus buttons;
-    int released = 0;
+    int cursor = 0;
+    int vm_idx = 0;        // 0=480p, 1=480i, 2=576p
+    int aspect_mode = ASP_STRETCH;
+    int filter_linear = 0; // Padrao: Nearest (letras mais vivas)
+    int profile_idx = 0;   // Padrao: DVD 512x288
+    int zoom_idx = 2;      // Padrao: Zoom 3x Mouse (720p legivel em tela 4K!)
+
+#ifdef GS_MODE_DTV_576P
+    const int num_vmodes = 3;
+#else
+    const int num_vmodes = 2;
+#endif
 
     init_scr();
     scr_clear();
     scr_setXY(2, 2);
-    scr_printf("==============================================\n");
-    scr_printf("  PStream PS2 - Fase 6.1 (Diagnostico + Audio)\n");
-    scr_printf("==============================================\n\n");
-    scr_printf("  IP do PS2: %s   ->   PC: %s\n\n", PS2_IP, PC_IP);
-    scr_printf("  Ativar Progressive Scan?\n\n");
-    scr_printf("    [ X ] SIM  - 480p progressivo (mais nitido)\n");
-    scr_printf("    [ O ] NAO  - 480i padrao (mais seguro)\n");
-#ifdef GS_MODE_DTV_576P
-    scr_printf("    [^ ] 576p  - PAL progressivo (experimental)\n");
-#endif
-    scr_printf("\n  Atalhos:\n");
-    scr_printf("    SELECT + L3     : Alternar 480p / 480i\n");
-    scr_printf("    SELECT + R3     : Filtro Nitido / Suave\n");
-    scr_printf("    SELECT + R1     : Tela Cheia / Barras 4:3\n");
-    scr_printf("    SELECT + L1     : Mudo / Som\n");
-    scr_printf("    L3 + R3 + START : Voltar para o LUNA\n\n");
-    scr_printf("  Aguardando controle na Porta 1...\n");
+    scr_printf("==================================================\n");
+    scr_printf("  PStream PS2 - Fase 6.4 (Menu + Stretch + Zoom)  \n");
+    scr_printf("==================================================\n");
+    scr_printf("  PS2: %s   ->   PC: %s\n\n", PS2_IP, PC_IP);
+    scr_printf("  D-Pad Cima/Baixo: escolher | Esq/Dir: alterar\n");
+    scr_printf("  [ X ] ou [ START ]: Iniciar Streaming\n");
 
-    sleep_ms(300);
+    render_menu_items(cursor, vm_idx, aspect_mode, filter_linear, profile_idx, zoom_idx);
+
+    scr_setXY(2, 16);
+    scr_printf("Atalhos depois de entrar:\n");
+    scr_printf("  SELECT + L3     : Alternar 480p / 480i\n");
+    scr_printf("  SELECT + R3     : Filtro Nitido / Suave\n");
+    scr_printf("  SELECT + R1     : Stretch / Barras / Corte 4:3\n");
+    scr_printf("  SELECT + L1     : Mudo / Som\n");
+    scr_printf("  L3 + R3 + START : Voltar para o LUNA\n\n");
+    scr_printf("  Aguardando controle na Porta 1...               \n");
+
+    sleep_ms(250);
 
     int status_printed = 0;
+    int released = 0;
+    u16 prev_btns = 0;
+
     while (1) {
         if (!(*pad_locked)) {
             *pad_locked = try_lock_dualshock();
@@ -385,34 +453,58 @@ static int ask_video_mode(int *pad_locked) {
         int state = padGetState(0, 0);
         if (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1) {
             if (!status_printed) {
-                scr_setXY(2, 21);
-                scr_printf("  Controle pronto! Pressione X ou O...      \n");
+                scr_setXY(2, 23);
+                scr_printf("  Controle pronto! Ajuste e aperte X ou START.    \n");
                 status_printed = 1;
             }
 
             if (padRead(0, 0, &buttons) != 0) {
                 u16 paddata = 0xFFFF ^ buttons.btns;
-                u16 choice_mask = PAD_CROSS | PAD_CIRCLE | PAD_TRIANGLE;
+                u16 nav_mask = PAD_CROSS | PAD_START | PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT;
 
                 if (!released) {
-                    if ((paddata & choice_mask) == 0) {
+                    if ((paddata & nav_mask) == 0) {
                         released = 1;
+                        prev_btns = paddata;
                     }
                 } else {
-                    if (paddata & PAD_CROSS) {
-                        sleep_ms(150);
-                        return VMODE_480P;
+                    u16 pressed = paddata & (u16)(~prev_btns);
+                    prev_btns = paddata;
+
+                    int changed = 0;
+                    if (pressed & PAD_UP) {
+                        cursor = (cursor + 4) % 5;
+                        changed = 1;
+                    } else if (pressed & PAD_DOWN) {
+                        cursor = (cursor + 1) % 5;
+                        changed = 1;
+                    } else if (pressed & PAD_LEFT) {
+                        if (cursor == 0) vm_idx = (vm_idx + num_vmodes - 1) % num_vmodes;
+                        else if (cursor == 1) aspect_mode = (aspect_mode + 2) % 3;
+                        else if (cursor == 2) filter_linear = !filter_linear;
+                        else if (cursor == 3) profile_idx = (profile_idx + NUM_PROFILES - 1) % NUM_PROFILES;
+                        else if (cursor == 4) zoom_idx = (zoom_idx + NUM_ZOOMS - 1) % NUM_ZOOMS;
+                        changed = 1;
+                    } else if (pressed & PAD_RIGHT) {
+                        if (cursor == 0) vm_idx = (vm_idx + 1) % num_vmodes;
+                        else if (cursor == 1) aspect_mode = (aspect_mode + 1) % 3;
+                        else if (cursor == 2) filter_linear = !filter_linear;
+                        else if (cursor == 3) profile_idx = (profile_idx + 1) % NUM_PROFILES;
+                        else if (cursor == 4) zoom_idx = (zoom_idx + 1) % NUM_ZOOMS;
+                        changed = 1;
+                    } else if (pressed & (PAD_CROSS | PAD_START)) {
+                        sleep_ms(120);
+                        *out_vmode = (vm_idx == 0) ? VMODE_480P : (vm_idx == 1 ? VMODE_480I : VMODE_576P);
+                        *out_aspect = aspect_mode;
+                        *out_filter = filter_linear;
+                        *out_profile = profile_idx;
+                        *out_zoom = zoom_idx;
+                        return;
                     }
-                    if (paddata & PAD_CIRCLE) {
-                        sleep_ms(150);
-                        return VMODE_480I;
+
+                    if (changed) {
+                        render_menu_items(cursor, vm_idx, aspect_mode, filter_linear, profile_idx, zoom_idx);
                     }
-#ifdef GS_MODE_DTV_576P
-                    if (paddata & PAD_TRIANGLE) {
-                        sleep_ms(150);
-                        return VMODE_576P;
-                    }
-#endif
                 }
             }
         }
@@ -462,7 +554,7 @@ static void setup_screen(GSGLOBAL *gsGlobal, int video_mode, GSTEXTURE *tex) {
 
 static int send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
                      u16 btns, u8 lx, u8 ly, u8 rx, u8 ry,
-                     u16 fps_x10, u16 dec_ms, u8 video_mode) {
+                     u16 fps_x10, u16 dec_ms, u8 video_mode, u8 cfg_byte) {
     if (sock_tx < 0) {
         return -1;
     }
@@ -477,6 +569,7 @@ static int send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
     cpkt.ps2_fps_x10 = fps_x10;
     cpkt.dec_ms = dec_ms;
     cpkt.video_mode = video_mode;
+    cpkt.reserved = cfg_byte;
     int s = sendto(sock_tx, &cpkt, sizeof(cpkt), 0,
                    (const struct sockaddr *)addr_pc, sizeof(*addr_pc));
     diag_ctrl_tx++;
@@ -484,27 +577,40 @@ static int send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
     return s;
 }
 
-static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_bars) {
+static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_mode) {
     float y0 = 0.0f;
     float y1 = (float)gsGlobal->Height;
-    if (aspect_bars) {
+    float u0 = 0.5f;
+    float u1 = (float)tex->Width - 0.5f;
+    float v0 = 0.5f;
+    float v1 = (float)tex->Height - 0.5f;
+
+    if (aspect_mode == ASP_BARS && (tex->Width * 3U > tex->Height * 4U)) {
         float bar = (float)gsGlobal->Height * 0.125f;
         y0 = bar;
         y1 = (float)gsGlobal->Height - bar;
+    } else if (aspect_mode == ASP_CROP43 && (tex->Width * 3U > tex->Height * 4U)) {
+        float target_w = (float)tex->Height * (4.0f / 3.0f);
+        float crop_x = ((float)tex->Width - target_w) * 0.5f;
+        if (crop_x > 0.0f) {
+            u0 = crop_x + 0.5f;
+            u1 = (float)tex->Width - crop_x - 0.5f;
+        }
     }
+
     FlushCache(0);
     gsKit_texture_upload(gsGlobal, tex);
     gsKit_prim_sprite_texture(gsGlobal, tex,
         0.0f, y0,
-        0.5f, 0.5f,
+        u0, v0,
         (float)gsGlobal->Width, y1,
-        (float)tex->Width - 0.5f, (float)tex->Height - 0.5f,
+        u1, v1,
         1, GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
 }
 
 static void draw_diag(int sock_rx, int bind_rx, int sock_aud, int bind_aud,
-                      int sock_tx, int pad_state) {
+                      int sock_tx, int pad_state, int profile_idx, int zoom_idx) {
     link_status = check_eth_link();
     scr_setXY(2, 6);
     scr_printf("IRX aud:%d/%d  d9:%d/%d  nm:%d/%d  sm:%d/%d    \n",
@@ -514,6 +620,8 @@ static void draw_diag(int sock_rx, int bind_rx, int sock_aud, int bind_aud,
                audio_ok, link_status, pad_state);
     scr_printf("SockRX:%d (bind=%d)  AUD:%d (bind=%d)  TX:%d  \n",
                sock_rx, bind_rx, sock_aud, bind_aud, sock_tx);
+    scr_printf("Cfg -> Perfil:%d  Zoom:%d                        \n",
+               profile_idx, zoom_idx);
     scr_printf("\n");
     scr_printf("CTRL_TX : %-8lu  (ultimo sendto=%d)          \n",
                (unsigned long)diag_ctrl_tx, diag_ctrl_last);
@@ -551,14 +659,20 @@ int main(int argc, char *argv[]) {
     padPortOpen(0, 0, padBuf);
     int pad_locked = try_lock_dualshock();
 
-    int video_mode = ask_video_mode(&pad_locked);
+    int video_mode = VMODE_480P;
+    int aspect_mode = ASP_STRETCH;
     int filter_linear = 0;
-    int aspect_bars = 0;
+    int profile_idx = 0;
+    int zoom_idx = 2;
+
+    ask_startup_menu(&pad_locked, &video_mode, &aspect_mode, &filter_linear,
+                     &profile_idx, &zoom_idx);
+    u8 cfg_byte = pack_pc_cfg(profile_idx, zoom_idx);
 
     scr_clear();
     scr_setXY(2, 2);
     scr_printf("==============================================\n");
-    scr_printf("  PStream Fase 6.1 - Diagnostico de Rede      \n");
+    scr_printf("  PStream Fase 6.4 - Diagnostico de Rede      \n");
     scr_printf("==============================================\n");
     scr_printf("  PS2 %s -> PC %s (Subindo rede...)\n", PS2_IP, PC_IP);
 
@@ -594,15 +708,15 @@ int main(int argc, char *argv[]) {
     addr_pc.sin_port = htons(CTRL_PORT);
     addr_pc.sin_addr.s_addr = parse_ipv4(PC_IP);
 
-    // Dispara 1 pacote imediato para anunciar ARP/IP ao PC e ao roteador
-    send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128, 0, 0, (u8)video_mode);
-    draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, padGetState(0, 0));
+    send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128, 0, 0, (u8)video_mode, cfg_byte);
+    draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, padGetState(0, 0),
+              profile_idx, zoom_idx);
 
     GSGLOBAL *gsGlobal = NULL;
     GSTEXTURE tex;
     memset(&tex, 0, sizeof(GSTEXTURE));
     tex.PSM = GS_PSM_CT32;
-    tex.Filter = GS_FILTER_NEAREST;
+    tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
 
     u32 *tex_fallback = NULL;
     unsigned char *active_pixels = NULL;
@@ -718,7 +832,6 @@ int main(int argc, char *argv[]) {
             idle_ticks++;
         }
 
-        // So toca no audsrv depois que o primeiro quadro estiver na tela
         pump_audio(sock_aud, gs_active);
 
         int drew = 0;
@@ -744,6 +857,7 @@ int main(int argc, char *argv[]) {
                         memset(tex_fallback, 0, TEX_MEM_BYTES);
                     }
                     setup_screen(gsGlobal, video_mode, &tex);
+                    gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
                     gs_active = 1;
                 }
 
@@ -769,7 +883,7 @@ int main(int argc, char *argv[]) {
                 tex.PSM = GS_PSM_CT32;
                 tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
 
-                draw_texture(gsGlobal, &tex, aspect_bars);
+                draw_texture(gsGlobal, &tex, aspect_mode);
 
                 if (prev_pixels) {
                     stbi_image_free(prev_pixels);
@@ -825,7 +939,7 @@ int main(int argc, char *argv[]) {
                         video_mode = (video_mode == VMODE_480I) ? VMODE_480P : VMODE_480I;
                         setup_screen(gsGlobal, video_mode, &tex);
                         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
-                        draw_texture(gsGlobal, &tex, aspect_bars);
+                        draw_texture(gsGlobal, &tex, aspect_mode);
                     }
                     prev_toggle_vid = tv_now;
 
@@ -833,15 +947,15 @@ int main(int argc, char *argv[]) {
                     if (tf_now && !prev_toggle_flt) {
                         filter_linear = !filter_linear;
                         tex.Filter = filter_linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST;
-                        draw_texture(gsGlobal, &tex, aspect_bars);
+                        draw_texture(gsGlobal, &tex, aspect_mode);
                     }
                     prev_toggle_flt = tf_now;
 
                     int ta_now = ((paddata & PAD_SELECT) && (paddata & PAD_R1));
                     if (ta_now && !prev_toggle_asp) {
-                        aspect_bars = !aspect_bars;
+                        aspect_mode = (aspect_mode + 1) % 3;
                         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
-                        draw_texture(gsGlobal, &tex, aspect_bars);
+                        draw_texture(gsGlobal, &tex, aspect_mode);
                     }
                     prev_toggle_asp = ta_now;
 
@@ -862,17 +976,17 @@ int main(int argc, char *argv[]) {
                     send_ctrl(sock_tx, &addr_pc, paddata,
                               buttons.ljoy_h, buttons.ljoy_v,
                               buttons.rjoy_h, buttons.rjoy_v,
-                              cur_fps_x10, cur_dec_ms, (u8)video_mode);
+                              cur_fps_x10, cur_dec_ms, (u8)video_mode, cfg_byte);
                 }
             } else if (!gs_active && send_now) {
                 last_ctrl_us = t_now;
                 send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
-                          cur_fps_x10, cur_dec_ms, (u8)video_mode);
+                          cur_fps_x10, cur_dec_ms, (u8)video_mode, cfg_byte);
             }
         } else if (!gs_active && send_now) {
             last_ctrl_us = t_now;
             send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
-                      cur_fps_x10, cur_dec_ms, (u8)video_mode);
+                      cur_fps_x10, cur_dec_ms, (u8)video_mode, cfg_byte);
         }
 
         if (!gs_active) {
@@ -880,7 +994,8 @@ int main(int argc, char *argv[]) {
             if ((t_now >= last_diag_us && (t_now - last_diag_us) >= 250000ULL) || diag_ticks >= 120) {
                 last_diag_us = t_now;
                 diag_ticks = 0;
-                draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, pad_state);
+                draw_diag(sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, pad_state,
+                          profile_idx, zoom_idx);
             }
         }
     }
