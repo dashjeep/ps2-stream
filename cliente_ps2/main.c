@@ -26,10 +26,11 @@ extern unsigned int size_smap_irx;
 extern unsigned char audsrv_irx[];
 extern unsigned int size_audsrv_irx;
 
-// PCPS2STREAM BY DASHJEEP - Fase 7.4
-// - Menu 100% no gsKit (elimina travamento ao voltar com L3+R3+START)
+// PCPS2STREAM BY DASHJEEP - Fase 7.4 (Revisada)
+// - Menu 100% no gsKit + gsKit_finish() + dreno UDP no menu (corrige travamento ~3a volta)
+// - audsrv iniciado 1x no boot em mudo; liga/desliga apenas por volume (corrige travamento de audio)
 // - Audio 12kHz Mono (24 KB/s) com buffer estavel
-// - Validacao buttons.ok + pacote neutro em falha de leitura do controle
+// - Validacao buttons.ok + pacote neutro + re-lock seguro do DualShock
 #define MAX_W             640
 #define MAX_H             480
 
@@ -98,7 +99,7 @@ typedef struct __attribute__((packed)) {
     u16 ps2_fps_x10;
     u16 dec_ms;
     u8  video_mode;
-    u8  reserved; // bit7=1 | bit6=pc720p | bit5=audio | bit4=in_menu | bit3=enq | bits0-2=perfil
+    u8  reserved; // bit7=1 | bit6=pc720p | bit5=audio | bit4=in_menu | bit3=livre | bits0-2=perfil
 } CtrlPacket;
 
 typedef struct {
@@ -877,6 +878,7 @@ static void present_ui_buffer(GSGLOBAL *gsGlobal, GSTEXTURE *tex) {
         (float)MAX_W - 0.5f, (float)MAX_H - 0.5f,
         1, GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
+    gsKit_finish();
 }
 // =========================================================================
 
@@ -990,8 +992,19 @@ static void init_audio(void) {
     fmt.freq = AUDIO_FREQ;
     fmt.channels = AUDIO_CHANNELS;
     if (audsrv_set_format(&fmt) == 0) {
-        audsrv_set_volume(MAX_VOLUME);
+        audsrv_set_volume(0); // comeca em mudo; nunca reinicializa depois
         audio_ok = 1;
+    }
+}
+
+static void set_audio_active(int enabled) {
+    audio_mute = !enabled;
+    aud_head = 0;
+    aud_count = 0;
+    aud_has_seq = 0;
+    aud_started = 0;
+    if (audio_ok) {
+        audsrv_set_volume(enabled ? MAX_VOLUME : 0);
     }
 }
 
@@ -1287,6 +1300,7 @@ static void ask_startup_menu(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
                              int *filter, int *profile,
                              int *pc720p, int *audio,
                              int net_ready, int sock_tx,
+                             int sock_rx, int sock_aud,
                              const struct sockaddr_in *addr_pc) {
     struct padButtonStatus buttons;
 
@@ -1314,14 +1328,17 @@ static void ask_startup_menu(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
     int released = 0;
     u16 prev_btns = 0;
     u64 last_hb_us = now_us();
+    u64 last_lock_us = last_hb_us;
 
     while (1) {
-        if (!(*pad_locked)) {
-            *pad_locked = try_lock_dualshock();
+        u64 t_now = now_us();
+
+        // Mantem a pilha ps2ip vazia e avisa o PC que esta pausado no menu
+        if (net_ready) {
+            drain_udp(sock_rx, &vpkt, sizeof(vpkt));
+            drain_udp(sock_aud, apkt, sizeof(apkt));
         }
 
-        // Mantem o PC informado de que o PS2 esta pausado no menu
-        u64 t_now = now_us();
         if (net_ready && sock_tx >= 0 && (t_now - last_hb_us) >= 200000ULL) {
             last_hb_us = t_now;
             u8 menu_cfg = pack_pc_cfg(profile_idx, 1, audio_enabled, pc_720p);
@@ -1332,6 +1349,13 @@ static void ask_startup_menu(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
         int now_ready = (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1);
         int need_redraw = 0;
 
+        if (!now_ready) {
+            *pad_locked = 0;
+        } else if (!(*pad_locked) && (t_now - last_lock_us) >= 1000000ULL) {
+            last_lock_us = t_now;
+            try_lock_dualshock();
+        }
+
         if (now_ready != pad_ready) {
             pad_ready = now_ready;
             need_redraw = 1;
@@ -1340,6 +1364,9 @@ static void ask_startup_menu(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
         if (now_ready) {
             memset(&buttons, 0, sizeof(buttons));
             if (padRead(0, 0, &buttons) != 0 && buttons.ok == 0) {
+                if (((buttons.mode >> 4) & 0x0F) == 0x07) {
+                    *pad_locked = 1;
+                }
                 u16 paddata = 0xFFFF ^ buttons.btns;
                 u16 nav_mask = PAD_CROSS | PAD_START | PAD_UP | PAD_DOWN |
                                PAD_LEFT | PAD_RIGHT | PAD_L3 | PAD_R3;
@@ -1379,6 +1406,10 @@ static void ask_startup_menu(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
                         need_redraw = 1;
                     } else if (pressed & (PAD_CROSS | PAD_START)) {
                         sleep_ms(100);
+                        if (net_ready) {
+                            drain_udp(sock_rx, &vpkt, sizeof(vpkt));
+                            drain_udp(sock_aud, apkt, sizeof(apkt));
+                        }
                         *vmode = (vm_idx == 0) ? VMODE_480P : (vm_idx == 1 ? VMODE_480I : VMODE_576P);
                         *aspect = aspect_mode;
                         *tv_size = tv_size_idx;
@@ -1401,6 +1432,9 @@ static void ask_startup_menu(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
 }
 
 static void setup_screen(GSGLOBAL *gsGlobal, int video_mode, GSTEXTURE *tex, int *vram_allocated) {
+    if (*vram_allocated) {
+        gsKit_finish();
+    }
     gsKit_vram_clear(gsGlobal);
     *vram_allocated = 0;
 
@@ -1481,6 +1515,7 @@ static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_mode, fl
         u1, v1,
         1, GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
+    gsKit_finish();
 }
 
 static void draw_diag_gs(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
@@ -1552,11 +1587,14 @@ static void draw_diag_gs(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
 int main(int argc, char *argv[]) {
     init_iop();
 
+    // Inicializa audsrv UMA unica vez no boot em mudo (evita travar ao mexer no menu/L1)
+    init_audio();
+
     padInit(0);
     padPortOpen(0, 0, padBuf);
-    int pad_locked = try_lock_dualshock();
+    int pad_locked = 0;
 
-    // Config padrao baseada na sua foto: 480p, STRETCH, 100%, SUAVE, HD-LITE, 1280x720, Audio OFF
+    // Config padrao: 480p, STRETCH, 100%, SUAVE, HD-LITE, 1280x720, Audio OFF
     int video_mode = VMODE_480P;
     int aspect_mode = ASP_STRETCH;
     int tv_size_idx = 0;
@@ -1592,24 +1630,15 @@ int main(int argc, char *argv[]) {
     while (1) {
         ask_startup_menu(gsGlobal, &tex, &pad_locked, &video_mode, &aspect_mode,
                          &tv_size_idx, &filter_linear, &profile_idx, &pc_720p,
-                         &audio_enabled, net_ready, sock_tx, &addr_pc);
+                         &audio_enabled, net_ready, sock_tx, sock_rx, sock_aud, &addr_pc);
 
         if (video_mode != last_video_mode) {
             setup_screen(gsGlobal, video_mode, &tex, &vram_allocated);
             last_video_mode = video_mode;
         }
 
-        audio_mute = !audio_enabled;
         float tv_scale = TV_SIZE_SCALES[tv_size_idx];
         u8 cfg_byte = pack_pc_cfg(profile_idx, 0, audio_enabled, pc_720p);
-
-        if (audio_enabled) {
-            if (!audio_ok) {
-                init_audio();
-            }
-        } else if (audio_ok) {
-            audsrv_stop_audio();
-        }
 
         if (!net_ready) {
             draw_diag_gs(gsGlobal, &tex, sock_rx, bind_rx, sock_aud, bind_aud,
@@ -1648,10 +1677,8 @@ int main(int argc, char *argv[]) {
             drain_udp(sock_aud, apkt, sizeof(apkt));
         }
 
-        aud_head = 0;
-        aud_count = 0;
-        aud_has_seq = 0;
-        aud_started = 0;
+        set_audio_active(audio_enabled);
+
         diag_vid_rx = 0;
         diag_vid_ok = 0;
         diag_vid_frames_done = 0;
@@ -1686,6 +1713,7 @@ int main(int argc, char *argv[]) {
         u64 stat_start_us = now_us();
         u64 last_ctrl_us = stat_start_us;
         u64 last_diag_us = stat_start_us;
+        u64 last_lock_us = stat_start_us;
         u32 stat_frames = 0;
         u64 stat_dec_us = 0;
         u16 cur_fps_x10 = 0;
@@ -1776,9 +1804,8 @@ int main(int argc, char *argv[]) {
                 idle_ticks++;
             }
 
-            if (audio_enabled) {
-                pump_audio(sock_aud, got_first_frame);
-            }
+            // Sempre drena sock_aud; so reproduz se audio_enabled e got_first_frame
+            pump_audio(sock_aud, got_first_frame && audio_enabled);
 
             int drew = 0;
             if (has_ready) {
@@ -1789,13 +1816,13 @@ int main(int argc, char *argv[]) {
                 int jw = 0, jh = 0;
                 int ok = decode_jpeg_to_ct16(jpg_ready, ready_bytes, tex_ct16_buf, &jw, &jh);
 
-                if (audio_enabled) {
-                    pump_audio(sock_aud, got_first_frame);
-                }
+                pump_audio(sock_aud, got_first_frame && audio_enabled);
 
                 if (ok && jw > 0 && jw <= MAX_W && jh > 0 && jh <= MAX_H) {
                     if (!got_first_frame) {
                         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
+                        gsKit_queue_exec(gsGlobal);
+                        gsKit_finish();
                         got_first_frame = 1;
                     }
 
@@ -1829,11 +1856,16 @@ int main(int argc, char *argv[]) {
                 stat_dec_us = 0;
             }
 
-            if (!pad_locked && (idle_ticks % 200 == 0)) {
-                pad_locked = try_lock_dualshock();
+            int pad_state = padGetState(0, 0);
+            int pad_online = (pad_state == PAD_STATE_STABLE || pad_state == PAD_STATE_FINDCTP1);
+
+            if (!pad_online) {
+                pad_locked = 0;
+            } else if (!pad_locked && (t_now - last_lock_us) >= 1000000ULL) {
+                last_lock_us = t_now;
+                try_lock_dualshock();
             }
 
-            int pad_state = padGetState(0, 0);
             int send_now = drew ||
                            (t_now >= last_ctrl_us && (t_now - last_ctrl_us) >= (got_first_frame ? 16000ULL : 200000ULL)) ||
                            (idle_ticks >= 16);
@@ -1842,10 +1874,13 @@ int main(int argc, char *argv[]) {
             }
 
             int pad_valid = 0;
-            if (pad_state == PAD_STATE_STABLE || pad_state == PAD_STATE_FINDCTP1) {
+            if (pad_online) {
                 memset(&buttons, 0, sizeof(buttons));
                 if (padRead(0, 0, &buttons) != 0 && buttons.ok == 0) {
                     pad_valid = 1;
+                    if (((buttons.mode >> 4) & 0x0F) == 0x07) {
+                        pad_locked = 1;
+                    }
                     u16 paddata = 0xFFFF ^ buttons.btns;
 
                     // Volta ao menu de configuracoes no proprio gsKit sem travar
@@ -1866,6 +1901,8 @@ int main(int argc, char *argv[]) {
                             setup_screen(gsGlobal, video_mode, &tex, &vram_allocated);
                             last_video_mode = video_mode;
                             gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
+                            gsKit_queue_exec(gsGlobal);
+                            gsKit_finish();
                             draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
                         }
                         prev_toggle_vid = tv_now;
@@ -1882,6 +1919,8 @@ int main(int argc, char *argv[]) {
                         if (ta_now && !prev_toggle_asp) {
                             aspect_mode = (aspect_mode + 1) % 3;
                             gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
+                            gsKit_queue_exec(gsGlobal);
+                            gsKit_finish();
                             draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
                         }
                         prev_toggle_asp = ta_now;
@@ -1889,19 +1928,9 @@ int main(int argc, char *argv[]) {
                         int tm_now = ((paddata & PAD_SELECT) && (paddata & PAD_L1));
                         if (tm_now && !prev_toggle_mute) {
                             audio_enabled = !audio_enabled;
-                            audio_mute = !audio_enabled;
-                            aud_head = 0;
-                            aud_count = 0;
-                            aud_has_seq = 0;
-                            aud_started = 0;
+                            drain_udp(sock_aud, apkt, sizeof(apkt));
+                            set_audio_active(audio_enabled);
                             cfg_byte = pack_pc_cfg(profile_idx, 0, audio_enabled, pc_720p);
-                            if (audio_enabled) {
-                                if (!audio_ok) {
-                                    init_audio();
-                                }
-                            } else if (audio_ok) {
-                                audsrv_stop_audio();
-                            }
                         }
                         prev_toggle_mute = tm_now;
                     }
@@ -1936,11 +1965,12 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        if (audio_ok) {
-            audsrv_stop_audio();
-        }
+        // Silencia audio e sincroniza o GS antes de voltar ao menu
+        set_audio_active(0);
+        gsKit_finish();
         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
         gsKit_queue_exec(gsGlobal);
+        gsKit_finish();
         sleep_ms(60);
     }
 
