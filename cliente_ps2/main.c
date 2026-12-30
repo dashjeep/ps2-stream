@@ -27,22 +27,19 @@ extern unsigned int size_smap_irx;
 extern unsigned char audsrv_irx[];
 extern unsigned int size_audsrv_irx;
 
-// PCPS2STREAM BY DASHJEEP - Fase 8.5 (Base estavel 7.4 + Fix/Diag rede, audio e GS)
-// - Mantem FastJpeg software + select() + Audio 12kHz Mono (protocolo PS2J/PS2C/PS2A)
-// - NetManInit() antes de ps2ipInit() + espera de link 6s + bind() em sock_tx + errno
-// - Diagnostico separado de LIBSD, audsrv_init(), audsrv_set_format(), NetMan e sockets
-// - dmaKit_wait(DMA_CHANNEL_GIF, 0) + trava 500ms no combo L3+R3+START
+// PCPS2STREAM BY DASHJEEP - Fase 8.6 (100% DHCP + IP no Menu)
+// - Base estavel 7.4 (FastJpeg software + select() + Audio 12kHz Mono)
+// - Zero IP fixo no .elf: depende totalmente do DHCP do roteador
+// - Polling DHCP nao-bloqueante direto no Menu (mostra IP do PS2 ao vivo)
+// - Descobre o IP do PC via PS2J (funciona com server.py em 0.0.0.0 ou IP fixo do PS2)
+// - Broadcast reduzido (1 pacote/seg na sub-rede) e timeout de 6s para nao poluir Wi-Fi
+// - dmaKit_wait redundante removido de draw_texture/present_ui_buffer
 #define MAX_W             640
 #define MAX_H             480
 
 #define CHUNK_SIZE        1400
 #define MAX_CHUNKS        250
 #define MAX_JPEG_BYTES    (MAX_CHUNKS * CHUNK_SIZE)
-
-#define PS2_IP            "192.168.1.180"
-#define PS2_MASK          "255.255.255.0"
-#define PS2_GW            "192.168.1.1"
-#define PC_IP             "192.168.1.150"
 
 #define VIDEO_PORT        5555
 #define CTRL_PORT         5556
@@ -782,6 +779,26 @@ static u16 aud_last_rx_seq = 0;
 static int audio_ok = 0;
 static int audio_mute = 1;
 
+// Estado dinamico de rede (100% DHCP, zero IP fixo)
+static int net_stack_inited = 0;
+static int g_dhcp_state = 0; // 0=init, 1=aguardando link, 2=pediu DHCP, 3=pronto
+static u64 g_last_dhcp_poll_us = 0;
+static u64 g_dhcp_req_us = 0;
+static u64 g_last_link_chk_us = 0;
+static int g_link_tries = 0;
+
+static u32 g_ps2_ip = 0;
+static u32 g_ps2_mask = 0;
+static u32 g_ps2_gw = 0;
+static u32 g_bcast_ip = 0;
+static u32 g_pc_ip = 0;
+static int g_pc_discovered = 0;
+
+static char g_ps2_ip_str[24] = "OBTENDO DHCP...";
+static char g_pc_ip_str[24]  = "AUTO (LAN)";
+static char g_bcast_ip_str[20] = "-";
+static char g_dhcp_tag[8]    = "INIT";
+
 static int mod_id_libsd = -99;
 static int mod_id_aud = -99, mod_ret_aud = -99;
 static int mod_id_dev9 = -99, mod_ret_dev9 = -99;
@@ -793,6 +810,9 @@ static int diag_aud_init = -99;
 static int diag_aud_fmt = -99;
 static int diag_netman_ret = -99;
 static int diag_net_init_ret = -99;
+static int diag_cfg_get = -99;
+static int diag_cfg_set = -99;
+static int diag_bcast_opt = -99;
 static int diag_tx_bind = -99;
 static int diag_ctrl_errno = 0;
 
@@ -888,7 +908,6 @@ static void present_ui_buffer(GSGLOBAL *gsGlobal, GSTEXTURE *tex) {
         1, GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
     gsKit_finish();
-    dmaKit_wait(DMA_CHANNEL_GIF, 0);
 }
 // =========================================================================
 
@@ -913,25 +932,12 @@ static void sleep_ms(u32 ms) {
     }
 }
 
-static u32 parse_ipv4(const char *s) {
-    u32 out = 0, val = 0;
-    int shift = 0;
-    while (1) {
-        if (*s >= '0' && *s <= '9') {
-            val = val * 10 + (u32)(*s - '0');
-        } else if (*s == '.' || *s == '\0') {
-            if (shift < 32) {
-                out |= (val & 0xFF) << shift;
-            }
-            val = 0;
-            shift += 8;
-            if (*s == '\0' || shift >= 32) {
-                break;
-            }
-        }
-        s++;
-    }
-    return out;
+static void format_ipv4(u32 addr, char *out, size_t out_len) {
+    snprintf(out, out_len, "%u.%u.%u.%u",
+             (unsigned)(addr & 0xFFU),
+             (unsigned)((addr >> 8) & 0xFFU),
+             (unsigned)((addr >> 16) & 0xFFU),
+             (unsigned)((addr >> 24) & 0xFFU));
 }
 
 static int sock_readable(int fd, int timeout_us) {
@@ -958,6 +964,54 @@ static void drain_udp(int fd, void *buf, size_t buf_len) {
             break;
         }
     }
+}
+
+static int lock_pc_ip(u32 pc_ip, struct sockaddr_in *addr_pc) {
+    if (pc_ip == 0 || pc_ip == 0xFFFFFFFFU || pc_ip == g_ps2_ip) {
+        return 0;
+    }
+    if (!g_pc_discovered || g_pc_ip != pc_ip) {
+        g_pc_ip = pc_ip;
+        g_pc_discovered = 1;
+        addr_pc->sin_family = AF_INET;
+        addr_pc->sin_port = htons(CTRL_PORT);
+        addr_pc->sin_addr.s_addr = pc_ip;
+        format_ipv4(pc_ip, g_pc_ip_str, sizeof(g_pc_ip_str));
+        return 1;
+    }
+    return 0;
+}
+
+static void clear_pc_ip(void) {
+    g_pc_discovered = 0;
+    g_pc_ip = 0;
+    strncpy(g_pc_ip_str, "AUTO (LAN)", sizeof(g_pc_ip_str) - 1);
+    g_pc_ip_str[sizeof(g_pc_ip_str) - 1] = '\0';
+}
+
+// Drena sock_rx no menu, mas se ja chegar PS2J do PC, trava o IP do PC na hora
+static int peek_drain_video_udp(int sock_rx, struct sockaddr_in *addr_pc) {
+    if (sock_rx < 0) {
+        return 0;
+    }
+    int changed = 0;
+    int guard = 0;
+    while (guard++ < 256 && sock_readable(sock_rx, 0)) {
+        struct sockaddr_in src;
+        socklen_t srclen = sizeof(src);
+        memset(&src, 0, sizeof(src));
+        int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), RECV_FLAGS,
+                         (struct sockaddr *)&src, &srclen);
+        if (n <= 0) {
+            break;
+        }
+        if (n >= VIDEO_HDR_SIZE && vpkt.magic == MAGIC_VIDEO_JPG) {
+            if (lock_pc_ip(src.sin_addr.s_addr, addr_pc)) {
+                changed = 1;
+            }
+        }
+    }
+    return changed;
 }
 
 static int check_eth_link(void) {
@@ -1020,35 +1074,227 @@ static void set_audio_active(int enabled) {
     }
 }
 
-static void init_network(void) {
-    if (mod_id_dev9 < 0 || mod_id_netman < 0 || mod_id_smap < 0) {
-        link_status = -2;
+static void init_net_stack(void) {
+    if (net_stack_inited) {
         return;
     }
-
-    struct ip4_addr ip, nm, gw;
-    ip.addr = parse_ipv4(PS2_IP);
-    nm.addr = parse_ipv4(PS2_MASK);
-    gw.addr = parse_ipv4(PS2_GW);
-
-    diag_netman_ret = NetManInit();
-    diag_net_init_ret = ps2ipInit(&ip, &nm, &gw);
-
-    int tries = 0;
-    while (tries < 30) {
-        link_status = check_eth_link();
-#if defined(NETMAN_NETIF_ETH_LINK_STATE_UP)
-        if (link_status == NETMAN_NETIF_ETH_LINK_STATE_UP) {
-            break;
-        }
-#else
-        if (tries >= 6) {
-            break;
-        }
-#endif
-        sleep_ms(200);
-        tries++;
+    if (mod_id_dev9 < 0 || mod_id_netman < 0 || mod_id_smap < 0) {
+        link_status = -2;
+        strncpy(g_dhcp_tag, "ERR", sizeof(g_dhcp_tag) - 1);
+        strncpy(g_ps2_ip_str, "ERRO IRX REDE", sizeof(g_ps2_ip_str) - 1);
+        return;
     }
+    struct ip4_addr ip0, nm0, gw0;
+    ip0.addr = 0;
+    nm0.addr = 0;
+    gw0.addr = 0;
+    diag_netman_ret = NetManInit();
+    diag_net_init_ret = ps2ipInit(&ip0, &nm0, &gw0);
+    net_stack_inited = 1;
+    g_dhcp_state = 1;
+    g_link_tries = 0;
+    strncpy(g_dhcp_tag, "LINK", sizeof(g_dhcp_tag) - 1);
+    strncpy(g_ps2_ip_str, "AGUARDANDO CABO", sizeof(g_ps2_ip_str) - 1);
+}
+
+static void ensure_sockets_open(int *net_ready,
+                                int *sock_rx, int *bind_rx,
+                                int *sock_aud, int *bind_aud,
+                                int *sock_tx) {
+    if (*sock_rx < 0) {
+        *sock_rx = socket(AF_INET, SOCK_DGRAM, 0);
+    }
+    if (*sock_rx >= 0 && *bind_rx != 0) {
+        struct sockaddr_in addr_rx;
+        memset(&addr_rx, 0, sizeof(addr_rx));
+        addr_rx.sin_family = AF_INET;
+        addr_rx.sin_port = htons(VIDEO_PORT);
+        addr_rx.sin_addr.s_addr = htonl(INADDR_ANY);
+        *bind_rx = bind(*sock_rx, (struct sockaddr *)&addr_rx, sizeof(addr_rx));
+    }
+
+    if (*sock_aud < 0) {
+        *sock_aud = socket(AF_INET, SOCK_DGRAM, 0);
+    }
+    if (*sock_aud >= 0 && *bind_aud != 0) {
+        struct sockaddr_in addr_aud;
+        memset(&addr_aud, 0, sizeof(addr_aud));
+        addr_aud.sin_family = AF_INET;
+        addr_aud.sin_port = htons(AUDIO_PORT);
+        addr_aud.sin_addr.s_addr = htonl(INADDR_ANY);
+        *bind_aud = bind(*sock_aud, (struct sockaddr *)&addr_aud, sizeof(addr_aud));
+    }
+
+    if (*sock_tx < 0) {
+        *sock_tx = socket(AF_INET, SOCK_DGRAM, 0);
+    }
+    if (*sock_tx >= 0) {
+#ifdef SO_BROADCAST
+        int bcast_en = 1;
+        diag_bcast_opt = setsockopt(*sock_tx, SOL_SOCKET, SO_BROADCAST,
+                                    &bcast_en, sizeof(bcast_en));
+#else
+        diag_bcast_opt = -999;
+#endif
+        if (diag_tx_bind != 0) {
+            struct sockaddr_in addr_tx;
+            memset(&addr_tx, 0, sizeof(addr_tx));
+            addr_tx.sin_family = AF_INET;
+            addr_tx.sin_port = htons(0);
+            addr_tx.sin_addr.s_addr = htonl(INADDR_ANY);
+            diag_tx_bind = bind(*sock_tx, (struct sockaddr *)&addr_tx, sizeof(addr_tx));
+        }
+    }
+
+    *net_ready = (*sock_rx >= 0 && *bind_rx == 0 &&
+                  *sock_aud >= 0 && *bind_aud == 0 &&
+                  *sock_tx >= 0);
+}
+
+// Maquina de estados DHCP nao-bloqueante. Retorna 1 quando o texto de status/IP mudou.
+static int poll_network_dhcp(int *net_ready,
+                             int *sock_rx, int *bind_rx,
+                             int *sock_aud, int *bind_aud,
+                             int *sock_tx) {
+    u64 t_now = now_us();
+    if (g_dhcp_state != 0 && (t_now - g_last_dhcp_poll_us) < 250000ULL) {
+        return 0;
+    }
+    g_last_dhcp_poll_us = t_now;
+
+    if (g_dhcp_state == 0) {
+        if (mod_id_dev9 < 0 || mod_id_netman < 0 || mod_id_smap < 0) {
+            if (strcmp(g_dhcp_tag, "ERR") != 0) {
+                init_net_stack();
+                return 1;
+            }
+            return 0;
+        }
+        init_net_stack();
+        return 1;
+    }
+
+    link_status = check_eth_link();
+    int link_up = 0;
+#if defined(NETMAN_NETIF_ETH_LINK_STATE_UP)
+    link_up = (link_status == NETMAN_NETIF_ETH_LINK_STATE_UP);
+#else
+    g_link_tries++;
+    link_up = (g_link_tries >= 4);
+#endif
+
+    t_ip_info ip_info;
+
+    if (g_dhcp_state == 1) {
+        if (!link_up) {
+            return 0;
+        }
+        memset(&ip_info, 0, sizeof(ip_info));
+        diag_cfg_get = ps2ip_getconfig("sm0", &ip_info);
+        if (diag_cfg_get > 0) {
+            ip_info.dhcp_enabled = 1;
+            ip_info.ipaddr.addr = 0;
+            ip_info.netmask.addr = 0;
+            ip_info.gw.addr = 0;
+            diag_cfg_set = ps2ip_setconfig(&ip_info);
+            g_dhcp_state = 2;
+            g_dhcp_req_us = t_now;
+            strncpy(g_dhcp_tag, "WAIT", sizeof(g_dhcp_tag) - 1);
+            strncpy(g_ps2_ip_str, "OBTENDO DHCP...", sizeof(g_ps2_ip_str) - 1);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (g_dhcp_state == 2) {
+        if (!link_up) {
+            g_dhcp_state = 1;
+            g_ps2_ip = 0;
+            g_bcast_ip = 0;
+            strncpy(g_bcast_ip_str, "-", sizeof(g_bcast_ip_str) - 1);
+            strncpy(g_dhcp_tag, "LINK", sizeof(g_dhcp_tag) - 1);
+            strncpy(g_ps2_ip_str, "SEM CABO", sizeof(g_ps2_ip_str) - 1);
+            return 1;
+        }
+
+        memset(&ip_info, 0, sizeof(ip_info));
+        if (ps2ip_getconfig("sm0", &ip_info) > 0 &&
+            ip_info.ipaddr.addr != 0 &&
+            ip_info.netmask.addr != 0) {
+            g_ps2_ip = ip_info.ipaddr.addr;
+            g_ps2_mask = ip_info.netmask.addr;
+            g_ps2_gw = ip_info.gw.addr;
+            g_bcast_ip = (g_ps2_ip & g_ps2_mask) | (~g_ps2_mask);
+            format_ipv4(g_ps2_ip, g_ps2_ip_str, sizeof(g_ps2_ip_str));
+            format_ipv4(g_bcast_ip, g_bcast_ip_str, sizeof(g_bcast_ip_str));
+            strncpy(g_dhcp_tag, "DHCP", sizeof(g_dhcp_tag) - 1);
+            g_dhcp_state = 3;
+            g_last_link_chk_us = t_now;
+            ensure_sockets_open(net_ready, sock_rx, bind_rx, sock_aud, bind_aud, sock_tx);
+            return 1;
+        }
+
+        // Sem resposta DHCP apos 12s -> pede renovacao novamente (nunca usa IP fixo)
+        if (t_now >= g_dhcp_req_us && (t_now - g_dhcp_req_us) >= 12000000ULL) {
+            memset(&ip_info, 0, sizeof(ip_info));
+            diag_cfg_get = ps2ip_getconfig("sm0", &ip_info);
+            if (diag_cfg_get > 0) {
+                ip_info.dhcp_enabled = 1;
+                ip_info.ipaddr.addr = 0;
+                ip_info.netmask.addr = 0;
+                ip_info.gw.addr = 0;
+                diag_cfg_set = ps2ip_setconfig(&ip_info);
+            }
+            g_dhcp_req_us = t_now;
+            strncpy(g_dhcp_tag, "RETRY", sizeof(g_dhcp_tag) - 1);
+            strncpy(g_ps2_ip_str, "SEM DHCP (RETRY)", sizeof(g_ps2_ip_str) - 1);
+            return 1;
+        }
+        return 0;
+    }
+
+    // g_dhcp_state == 3 (pronto)
+    if (!(*net_ready)) {
+        ensure_sockets_open(net_ready, sock_rx, bind_rx, sock_aud, bind_aud, sock_tx);
+    }
+
+    if (t_now >= g_last_link_chk_us && (t_now - g_last_link_chk_us) >= 2000000ULL) {
+        g_last_link_chk_us = t_now;
+        if (!link_up) {
+            g_ps2_ip = 0;
+            g_bcast_ip = 0;
+            clear_pc_ip();
+            g_dhcp_state = 1;
+            strncpy(g_bcast_ip_str, "-", sizeof(g_bcast_ip_str) - 1);
+            strncpy(g_dhcp_tag, "LINK", sizeof(g_dhcp_tag) - 1);
+            strncpy(g_ps2_ip_str, "SEM CABO", sizeof(g_ps2_ip_str) - 1);
+            return 1;
+        }
+        memset(&ip_info, 0, sizeof(ip_info));
+        if (ps2ip_getconfig("sm0", &ip_info) > 0) {
+            if (ip_info.ipaddr.addr == 0) {
+                g_ps2_ip = 0;
+                g_bcast_ip = 0;
+                clear_pc_ip();
+                g_dhcp_state = 2;
+                g_dhcp_req_us = t_now;
+                strncpy(g_bcast_ip_str, "-", sizeof(g_bcast_ip_str) - 1);
+                strncpy(g_dhcp_tag, "WAIT", sizeof(g_dhcp_tag) - 1);
+                strncpy(g_ps2_ip_str, "OBTENDO DHCP...", sizeof(g_ps2_ip_str) - 1);
+                return 1;
+            }
+            if (ip_info.ipaddr.addr != g_ps2_ip || ip_info.netmask.addr != g_ps2_mask) {
+                g_ps2_ip = ip_info.ipaddr.addr;
+                g_ps2_mask = ip_info.netmask.addr;
+                g_ps2_gw = ip_info.gw.addr;
+                g_bcast_ip = (g_ps2_ip & g_ps2_mask) | (~g_ps2_mask);
+                format_ipv4(g_ps2_ip, g_ps2_ip_str, sizeof(g_ps2_ip_str));
+                format_ipv4(g_bcast_ip, g_bcast_ip_str, sizeof(g_bcast_ip_str));
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static void pump_audio(int sock_aud, int play_enabled) {
@@ -1180,7 +1426,7 @@ static void sanitize_axes(const struct padButtonStatus *b, u8 *lx, u8 *ly, u8 *r
 static int send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
                      u16 btns, u8 lx, u8 ly, u8 rx, u8 ry,
                      u16 fps_x10, u16 dec_ms, u8 video_mode, u8 cfg_byte) {
-    if (sock_tx < 0) {
+    if (sock_tx < 0 || g_dhcp_state != 3) {
         diag_ctrl_errno = -1;
         return -1;
     }
@@ -1197,9 +1443,23 @@ static int send_ctrl(int sock_tx, const struct sockaddr_in *addr_pc,
     cpkt.video_mode = video_mode;
     cpkt.reserved = cfg_byte;
 
+    int s = -1;
     errno = 0;
-    int s = sendto(sock_tx, &cpkt, sizeof(cpkt), 0,
+
+    if (g_pc_discovered && g_pc_ip != 0) {
+        s = sendto(sock_tx, &cpkt, sizeof(cpkt), 0,
                    (const struct sockaddr *)addr_pc, sizeof(*addr_pc));
+    } else {
+        // Apenas 1 broadcast na sub-rede (reduz trafego no Wi-Fi)
+        struct sockaddr_in baddr;
+        memset(&baddr, 0, sizeof(baddr));
+        baddr.sin_family = AF_INET;
+        baddr.sin_port = htons(CTRL_PORT);
+        baddr.sin_addr.s_addr = (g_bcast_ip != 0) ? g_bcast_ip : 0xFFFFFFFFU;
+        s = sendto(sock_tx, &cpkt, sizeof(cpkt), 0,
+                   (const struct sockaddr *)&baddr, sizeof(baddr));
+    }
+
     diag_ctrl_tx++;
     diag_ctrl_last = s;
     diag_ctrl_errno = (s < 0) ? errno : 0;
@@ -1225,12 +1485,14 @@ static void render_menu_gs(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
 
     char line[96];
     fb_draw_str(0, 0, "==========================================================================", c_cyan, c_hdr_bg, 0);
-    fb_draw_str(0, 1, "                   PCPS2STREAM BY DASHJEEP (v8.5)                         ", c_white, c_hdr_bg, 0);
+    fb_draw_str(0, 1, "               PCPS2STREAM BY DASHJEEP (v8.6 DHCP-MENU)                   ", c_white, c_hdr_bg, 0);
     fb_draw_str(0, 2, "==========================================================================", c_cyan, c_hdr_bg, 0);
 
-    snprintf(line, sizeof(line), "  PS2: %s -> PC: %s   |   [X] ou [START] Iniciar", PS2_IP, PC_IP);
-    fb_draw_str(0, 3, line, c_yellow, c_bg, 0);
-    fb_draw_str(0, 4, "  Cima/Baixo: navegar   |   Esq/Dir: alterar   |   L3+R3+START: menu", c_gray, c_bg, 0);
+    snprintf(line, sizeof(line), "  PS2: %s (%s) | PC: %s",
+             g_ps2_ip_str, g_dhcp_tag, g_pc_ip_str);
+    fb_draw_str(0, 3, line, (g_dhcp_state == 3) ? c_green : c_yellow, c_bg, 0);
+
+    fb_draw_str(0, 4, "  Cima/Baixo: navegar | Esq/Dir: mudar | [X/START]: iniciar", c_gray, c_bg, 0);
 
     const char *vm_label = "480p (Progressivo)              ";
     if (vm_idx == 1) {
@@ -1321,9 +1583,9 @@ static void ask_startup_menu(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
                              int *aspect, int *tv_size,
                              int *filter, int *profile,
                              int *pc720p, int *audio,
-                             int net_ready, int sock_tx,
-                             int sock_rx, int sock_aud,
-                             const struct sockaddr_in *addr_pc) {
+                             int *net_ready, int *sock_tx, int *bind_rx,
+                             int *sock_rx, int *sock_aud, int *bind_aud,
+                             struct sockaddr_in *addr_pc) {
     struct padButtonStatus buttons;
 
 #ifdef GS_MODE_DTV_576P
@@ -1354,22 +1616,29 @@ static void ask_startup_menu(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
 
     while (1) {
         u64 t_now = now_us();
+        int need_redraw = 0;
 
-        // Mantem a pilha ps2ip vazia e avisa o PC que esta pausado no menu
-        if (net_ready) {
-            drain_udp(sock_rx, &vpkt, sizeof(vpkt));
-            drain_udp(sock_aud, apkt, sizeof(apkt));
+        // Sobe a pilha e consulta DHCP em segundo plano para exibir o IP real ja no menu
+        if (poll_network_dhcp(net_ready, sock_rx, bind_rx, sock_aud, bind_aud, sock_tx)) {
+            need_redraw = 1;
         }
 
-        if (net_ready && sock_tx >= 0 && (t_now - last_hb_us) >= 200000ULL) {
-            last_hb_us = t_now;
-            u8 menu_cfg = pack_pc_cfg(profile_idx, 1, audio_enabled, pc_720p);
-            send_ctrl(sock_tx, addr_pc, 0, 128, 128, 128, 128, 0, 0, (u8)VMODE_480P, menu_cfg);
+        if (*net_ready && g_dhcp_state == 3) {
+            if (peek_drain_video_udp(*sock_rx, addr_pc)) {
+                need_redraw = 1;
+            }
+            drain_udp(*sock_aud, apkt, sizeof(apkt));
+
+            u64 hb_interval = g_pc_discovered ? 200000ULL : 1000000ULL;
+            if (*sock_tx >= 0 && (t_now - last_hb_us) >= hb_interval) {
+                last_hb_us = t_now;
+                u8 menu_cfg = pack_pc_cfg(profile_idx, 1, audio_enabled, pc_720p);
+                send_ctrl(*sock_tx, addr_pc, 0, 128, 128, 128, 128, 0, 0, (u8)VMODE_480P, menu_cfg);
+            }
         }
 
         int state = padGetState(0, 0);
         int now_ready = (state == PAD_STATE_STABLE || state == PAD_STATE_FINDCTP1);
-        int need_redraw = 0;
 
         if (!now_ready) {
             *pad_locked = 0;
@@ -1428,9 +1697,9 @@ static void ask_startup_menu(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
                         need_redraw = 1;
                     } else if (pressed & (PAD_CROSS | PAD_START)) {
                         sleep_ms(100);
-                        if (net_ready) {
-                            drain_udp(sock_rx, &vpkt, sizeof(vpkt));
-                            drain_udp(sock_aud, apkt, sizeof(apkt));
+                        if (*net_ready) {
+                            peek_drain_video_udp(*sock_rx, addr_pc);
+                            drain_udp(*sock_aud, apkt, sizeof(apkt));
                         }
                         *vmode = (vm_idx == 0) ? VMODE_480P : (vm_idx == 1 ? VMODE_480I : VMODE_576P);
                         *aspect = aspect_mode;
@@ -1539,7 +1808,6 @@ static void draw_texture(GSGLOBAL *gsGlobal, GSTEXTURE *tex, int aspect_mode, fl
         1, GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0x00));
     gsKit_queue_exec(gsGlobal);
     gsKit_finish();
-    dmaKit_wait(DMA_CHANNEL_GIF, 0);
 }
 
 static void draw_diag_gs(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
@@ -1560,11 +1828,14 @@ static void draw_diag_gs(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
 
     char line[96];
     fb_draw_str(0, 0, "==========================================================================", c_cyan, c_hdr_bg, 0);
-    fb_draw_str(0, 1, "                   PCPS2STREAM BY DASHJEEP (v8.5)                         ", c_white, c_hdr_bg, 0);
+    fb_draw_str(0, 1, "               PCPS2STREAM BY DASHJEEP (v8.6 DHCP-MENU)                   ", c_white, c_hdr_bg, 0);
     fb_draw_str(0, 2, "==========================================================================", c_cyan, c_hdr_bg, 0);
 
-    snprintf(line, sizeof(line), "  PS2 %s -> PC %s (%s)", PS2_IP, PC_IP, status_msg);
+    snprintf(line, sizeof(line), "  PS2: %s (%s) -> PC: %s", g_ps2_ip_str, g_dhcp_tag, g_pc_ip_str);
     fb_draw_str(0, 3, line, c_yellow, c_bg, 0);
+
+    snprintf(line, sizeof(line), "  %s | Bcast: %s", status_msg, g_bcast_ip_str);
+    fb_draw_str(0, 4, line, c_cyan, c_bg, 0);
 
     snprintf(line, sizeof(line), "  IRX sd:%d aud:%d/%d d9:%d/%d nm:%d/%d sm:%d/%d",
              mod_id_libsd, mod_id_aud, mod_ret_aud, mod_id_dev9, mod_ret_dev9,
@@ -1576,17 +1847,18 @@ static void draw_diag_gs(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
              audio_enabled ? "ON " : "OFF", link_status, pad_state);
     fb_draw_str(0, 6, line, c_white, c_bg, 0);
 
-    snprintf(line, sizeof(line), "  SockRX:%d(b=%d) AUD:%d(b=%d) TX:%d(b=%d)",
-             sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, diag_tx_bind);
+    snprintf(line, sizeof(line), "  SockRX:%d(b=%d) AUD:%d(b=%d) TX:%d(b=%d,bc=%d)",
+             sock_rx, bind_rx, sock_aud, bind_aud, sock_tx, diag_tx_bind, diag_bcast_opt);
     fb_draw_str(0, 7, line, c_white, c_bg, 0);
 
-    snprintf(line, sizeof(line), "  nm:%d ip:%d | Perfil:%d PC:%s TamTV:%d",
-             diag_netman_ret, diag_net_init_ret,
+    snprintf(line, sizeof(line), "  nm:%d ip:%d cfg:%d/%d | Perf:%d PC:%s TV:%d",
+             diag_netman_ret, diag_net_init_ret, diag_cfg_get, diag_cfg_set,
              profile_idx, pc_720p ? "720p " : "1080p", tv_size_idx);
     fb_draw_str(0, 8, line, c_cyan, c_bg, 0);
 
-    snprintf(line, sizeof(line), "  CTRL_TX : %-7lu sendto=%d err=%d",
-             (unsigned long)diag_ctrl_tx, diag_ctrl_last, diag_ctrl_errno);
+    snprintf(line, sizeof(line), "  CTRL_TX : %-6lu sendto=%d err=%d (%s)",
+             (unsigned long)diag_ctrl_tx, diag_ctrl_last, diag_ctrl_errno,
+             g_pc_discovered ? "UNICAST" : "BCAST");
     fb_draw_str(0, 10, line, c_green, c_bg, 0);
 
     snprintf(line, sizeof(line), "  VID_RX  : %-8lu  PS2J_OK: %-8lu",
@@ -1605,7 +1877,7 @@ static void draw_diag_gs(GSGLOBAL *gsGlobal, GSTEXTURE *tex,
              (unsigned long)diag_aud_rx, (unsigned long)diag_aud_ok);
     fb_draw_str(0, 14, line, c_white, c_bg, 0);
 
-    fb_draw_str(0, 17, "  Aguardando video do PC... (L3 + R3 + START volta ao menu)", c_yellow, c_bg, 0);
+    fb_draw_str(0, 17, "  server.py: use 0.0.0.0 ou o IP PS2 acima | L3+R3+START: menu", c_yellow, c_bg, 0);
 
     present_ui_buffer(gsGlobal, tex);
 }
@@ -1657,7 +1929,8 @@ int main(int argc, char *argv[]) {
     while (1) {
         ask_startup_menu(gsGlobal, &tex, &pad_locked, &video_mode, &aspect_mode,
                          &tv_size_idx, &filter_linear, &profile_idx, &pc_720p,
-                         &audio_enabled, net_ready, sock_tx, sock_rx, sock_aud, &addr_pc);
+                         &audio_enabled, &net_ready, &sock_tx, &bind_rx,
+                         &sock_rx, &sock_aud, &bind_aud, &addr_pc);
 
         if (video_mode != last_video_mode) {
             setup_screen(gsGlobal, video_mode, &tex, &vram_allocated);
@@ -1667,55 +1940,8 @@ int main(int argc, char *argv[]) {
         float tv_scale = TV_SIZE_SCALES[tv_size_idx];
         u8 cfg_byte = pack_pc_cfg(profile_idx, 0, audio_enabled, pc_720p);
 
-        if (!net_ready) {
-            draw_diag_gs(gsGlobal, &tex, sock_rx, bind_rx, sock_aud, bind_aud,
-                         sock_tx, padGetState(0, 0), profile_idx, pc_720p,
-                         tv_size_idx, audio_enabled, "Subindo rede...");
-            init_network();
-
-            if (sock_rx < 0) {
-                sock_rx = socket(AF_INET, SOCK_DGRAM, 0);
-            }
-            if (sock_rx >= 0 && bind_rx != 0) {
-                struct sockaddr_in addr_rx;
-                memset(&addr_rx, 0, sizeof(addr_rx));
-                addr_rx.sin_family = AF_INET;
-                addr_rx.sin_port = htons(VIDEO_PORT);
-                addr_rx.sin_addr.s_addr = htonl(INADDR_ANY);
-                bind_rx = bind(sock_rx, (struct sockaddr *)&addr_rx, sizeof(addr_rx));
-            }
-
-            if (sock_aud < 0) {
-                sock_aud = socket(AF_INET, SOCK_DGRAM, 0);
-            }
-            if (sock_aud >= 0 && bind_aud != 0) {
-                struct sockaddr_in addr_aud;
-                memset(&addr_aud, 0, sizeof(addr_aud));
-                addr_aud.sin_family = AF_INET;
-                addr_aud.sin_port = htons(AUDIO_PORT);
-                addr_aud.sin_addr.s_addr = htonl(INADDR_ANY);
-                bind_aud = bind(sock_aud, (struct sockaddr *)&addr_aud, sizeof(addr_aud));
-            }
-
-            if (sock_tx < 0) {
-                sock_tx = socket(AF_INET, SOCK_DGRAM, 0);
-            }
-            if (sock_tx >= 0 && diag_tx_bind != 0) {
-                struct sockaddr_in addr_tx;
-                memset(&addr_tx, 0, sizeof(addr_tx));
-                addr_tx.sin_family = AF_INET;
-                addr_tx.sin_port = htons(0);
-                addr_tx.sin_addr.s_addr = htonl(INADDR_ANY);
-                diag_tx_bind = bind(sock_tx, (struct sockaddr *)&addr_tx, sizeof(addr_tx));
-            }
-
-            addr_pc.sin_family = AF_INET;
-            addr_pc.sin_port = htons(CTRL_PORT);
-            addr_pc.sin_addr.s_addr = parse_ipv4(PC_IP);
-
-            net_ready = (sock_rx >= 0 && sock_aud >= 0 && sock_tx >= 0);
-        } else {
-            drain_udp(sock_rx, &vpkt, sizeof(vpkt));
+        if (net_ready) {
+            peek_drain_video_udp(sock_rx, &addr_pc);
             drain_udp(sock_aud, apkt, sizeof(apkt));
         }
 
@@ -1730,10 +1956,15 @@ int main(int argc, char *argv[]) {
         diag_aud_rx = 0;
         diag_aud_ok = 0;
 
-        send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128, 0, 0, (u8)video_mode, cfg_byte);
+        if (net_ready && g_dhcp_state == 3) {
+            send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128, 0, 0, (u8)video_mode, cfg_byte);
+        }
+
+        const char *init_msg = (g_dhcp_state != 3) ? "Aguardando IP via DHCP..."
+                             : (g_pc_discovered ? "Conectando ao PC..." : "Buscando PC na LAN...");
         draw_diag_gs(gsGlobal, &tex, sock_rx, bind_rx, sock_aud, bind_aud,
                      sock_tx, padGetState(0, 0), profile_idx, pc_720p,
-                     tv_size_idx, audio_enabled, "Conectando...");
+                     tv_size_idx, audio_enabled, init_msg);
 
         int got_first_frame = 0;
         int has_asm = 0;
@@ -1757,16 +1988,27 @@ int main(int argc, char *argv[]) {
         u64 last_ctrl_us = session_start_us;
         u64 last_diag_us = session_start_us;
         u64 last_lock_us = session_start_us;
+        u64 last_vid_rx_us = session_start_us;
         u32 stat_frames = 0;
         u64 stat_dec_us = 0;
         u16 cur_fps_x10 = 0;
         u16 cur_dec_ms = 0;
 
         while (1) {
-            if (sock_readable(sock_rx, 2000)) {
+            // Se iniciou antes do DHCP concluir, segue tentando ate pegar IP
+            if (!got_first_frame) {
+                poll_network_dhcp(&net_ready, &sock_rx, &bind_rx, &sock_aud, &bind_aud, &sock_tx);
+            }
+
+            if (net_ready && g_dhcp_state == 3 && sock_readable(sock_rx, 2000)) {
                 int vguard = 0;
                 while (vguard++ < 64) {
-                    int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), RECV_FLAGS, NULL, NULL);
+                    struct sockaddr_in src_addr;
+                    socklen_t src_len = sizeof(src_addr);
+                    memset(&src_addr, 0, sizeof(src_addr));
+
+                    int n = recvfrom(sock_rx, &vpkt, sizeof(vpkt), RECV_FLAGS,
+                                     (struct sockaddr *)&src_addr, &src_len);
                     if (n <= 0) {
                         break;
                     }
@@ -1784,6 +2026,8 @@ int main(int argc, char *argv[]) {
                         n == (int)(VIDEO_HDR_SIZE + vpkt.payload_len)) {
 
                         diag_vid_ok++;
+                        last_vid_rx_us = now_us();
+                        lock_pc_ip(src_addr.sin_addr.s_addr, &addr_pc);
 
                         int accept = 1;
                         if (!has_asm) {
@@ -1845,10 +2089,14 @@ int main(int argc, char *argv[]) {
                 }
             } else {
                 idle_ticks++;
+                if (!net_ready || g_dhcp_state != 3) {
+                    sleep_ms(20);
+                }
             }
 
-            // Sempre drena sock_aud; so reproduz se audio_enabled e got_first_frame
-            pump_audio(sock_aud, got_first_frame && audio_enabled);
+            if (net_ready && g_dhcp_state == 3) {
+                pump_audio(sock_aud, got_first_frame && audio_enabled);
+            }
 
             int drew = 0;
             if (has_ready) {
@@ -1859,14 +2107,15 @@ int main(int argc, char *argv[]) {
                 int jw = 0, jh = 0;
                 int ok = decode_jpeg_to_ct16(jpg_ready, ready_bytes, tex_ct16_buf, &jw, &jh);
 
-                pump_audio(sock_aud, got_first_frame && audio_enabled);
+                if (net_ready && g_dhcp_state == 3) {
+                    pump_audio(sock_aud, got_first_frame && audio_enabled);
+                }
 
                 if (ok && jw > 0 && jw <= MAX_W && jh > 0 && jh <= MAX_H) {
                     if (!got_first_frame) {
                         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
                         gsKit_queue_exec(gsGlobal);
                         gsKit_finish();
-                        dmaKit_wait(DMA_CHANNEL_GIF, 0);
                         got_first_frame = 1;
                     }
 
@@ -1891,6 +2140,13 @@ int main(int argc, char *argv[]) {
             }
 
             u64 t_now = now_us();
+
+            // Tolerancia de 6s sem PS2J antes de voltar a anunciar (evita cair em broadcast no Wi-Fi)
+            if (g_pc_discovered && t_now >= last_vid_rx_us && (t_now - last_vid_rx_us) >= 6000000ULL) {
+                clear_pc_ip();
+                last_vid_rx_us = t_now;
+            }
+
             if (t_now >= stat_start_us && (t_now - stat_start_us) >= 1000000ULL) {
                 u64 dt = t_now - stat_start_us;
                 cur_fps_x10 = (u16)((stat_frames * 10000000ULL) / dt);
@@ -1910,9 +2166,17 @@ int main(int argc, char *argv[]) {
                 try_lock_dualshock();
             }
 
-            int send_now = drew ||
-                           (t_now >= last_ctrl_us && (t_now - last_ctrl_us) >= (got_first_frame ? 16000ULL : 200000ULL)) ||
-                           (idle_ticks >= 16);
+            int send_now = 0;
+            if (net_ready && g_dhcp_state == 3) {
+                if (got_first_frame && g_pc_discovered) {
+                    send_now = drew ||
+                               (t_now >= last_ctrl_us && (t_now - last_ctrl_us) >= 16000ULL) ||
+                               (idle_ticks >= 16);
+                } else {
+                    u64 interval = g_pc_discovered ? 250000ULL : 1000000ULL;
+                    send_now = (t_now >= last_ctrl_us && (t_now - last_ctrl_us) >= interval);
+                }
+            }
             if (idle_ticks >= 16) {
                 idle_ticks = 0;
             }
@@ -1930,11 +2194,13 @@ int main(int argc, char *argv[]) {
                     // Volta ao menu de configuracoes no proprio gsKit sem travar (trava 500ms)
                     if ((t_now >= session_start_us && (t_now - session_start_us) >= 500000ULL) &&
                         (paddata & PAD_L3) && (paddata & PAD_R3) && (paddata & PAD_START)) {
-                        u8 menu_cfg = pack_pc_cfg(profile_idx, 1, audio_enabled, pc_720p);
-                        for (int k = 0; k < 3; k++) {
-                            send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
-                                      0, 0, (u8)video_mode, menu_cfg);
-                            sleep_ms(10);
+                        if (net_ready && g_dhcp_state == 3) {
+                            u8 menu_cfg = pack_pc_cfg(profile_idx, 1, audio_enabled, pc_720p);
+                            for (int k = 0; k < 3; k++) {
+                                send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
+                                          0, 0, (u8)video_mode, menu_cfg);
+                                sleep_ms(10);
+                            }
                         }
                         break;
                     }
@@ -1948,7 +2214,6 @@ int main(int argc, char *argv[]) {
                             gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
                             gsKit_queue_exec(gsGlobal);
                             gsKit_finish();
-                            dmaKit_wait(DMA_CHANNEL_GIF, 0);
                             draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
                         }
                         prev_toggle_vid = tv_now;
@@ -1967,7 +2232,6 @@ int main(int argc, char *argv[]) {
                             gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
                             gsKit_queue_exec(gsGlobal);
                             gsKit_finish();
-                            dmaKit_wait(DMA_CHANNEL_GIF, 0);
                             draw_texture(gsGlobal, &tex, aspect_mode, tv_scale);
                         }
                         prev_toggle_asp = ta_now;
@@ -1975,7 +2239,9 @@ int main(int argc, char *argv[]) {
                         int tm_now = ((paddata & PAD_SELECT) && (paddata & PAD_L1));
                         if (tm_now && !prev_toggle_mute) {
                             audio_enabled = !audio_enabled;
-                            drain_udp(sock_aud, apkt, sizeof(apkt));
+                            if (net_ready) {
+                                drain_udp(sock_aud, apkt, sizeof(apkt));
+                            }
                             set_audio_active(audio_enabled);
                             cfg_byte = pack_pc_cfg(profile_idx, 0, audio_enabled, pc_720p);
                         }
@@ -1993,7 +2259,6 @@ int main(int argc, char *argv[]) {
                 }
             }
 
-            // Se o controle falhar por 1 quadro durante o jogo, envia centro neutro
             if (!pad_valid && send_now) {
                 last_ctrl_us = t_now;
                 send_ctrl(sock_tx, &addr_pc, 0, 128, 128, 128, 128,
@@ -2005,9 +2270,11 @@ int main(int argc, char *argv[]) {
                 if ((t_now >= last_diag_us && (t_now - last_diag_us) >= 300000ULL) || diag_ticks >= 140) {
                     last_diag_us = t_now;
                     diag_ticks = 0;
+                    const char *msg = (g_dhcp_state != 3) ? "Aguardando IP via DHCP..."
+                                    : (g_pc_discovered ? "Conectando ao PC..." : "Buscando PC na LAN...");
                     draw_diag_gs(gsGlobal, &tex, sock_rx, bind_rx, sock_aud, bind_aud,
                                  sock_tx, pad_state, profile_idx, pc_720p,
-                                 tv_size_idx, audio_enabled, "Aguardando PC...");
+                                 tv_size_idx, audio_enabled, msg);
                 }
             }
         }
@@ -2015,11 +2282,9 @@ int main(int argc, char *argv[]) {
         // Silencia audio e sincroniza o GS antes de voltar ao menu
         set_audio_active(0);
         gsKit_finish();
-        dmaKit_wait(DMA_CHANNEL_GIF, 0);
         gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00));
         gsKit_queue_exec(gsGlobal);
         gsKit_finish();
-        dmaKit_wait(DMA_CHANNEL_GIF, 0);
         sleep_ms(60);
     }
 
